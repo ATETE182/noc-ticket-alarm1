@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NOC ticket alarm</title>
+<meta name="description" content="A working prototype of a network operations ticket tracker. You add fault tickets, start a team-on-the-way countdown that rings an alarm, hold and resume the clock, close tickets to get the repair time and breach status, and read an end-of-day report in the tracker sheet layout.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: dense operations console. Top bar with tabs, board of ticket cards on the left of the eye line,
+   report as a ruled table like the paper tracker. Teal-green headers echo the Excel report. */
+:root{
+  --bg:#f3f6f5; --panel:#ffffff; --ink:#15231f; --muted:#5d6f69; --line:#d3ddda;
+  --accent:#2f5d50; --accent-ink:#ffffff;
+  --good:#2e7d32; --warn:#b26a00; --bad:#c62828; --good-bg:#e4f3e6; --warn-bg:#fdf0d8; --bad-bg:#fbe3e3;
+  --font:'IBM Plex Sans',system-ui,sans-serif; --mono:'IBM Plex Mono',ui-monospace,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f1815; --panel:#18241f; --ink:#e4efeb; --muted:#93a8a1; --line:#2c3d37;
+  --accent:#5fa392; --accent-ink:#08130f;
+  --good:#6fcf76; --warn:#f0b24a; --bad:#ff7b7b; --good-bg:#183422; --warn-bg:#3a2d10; --bad-bg:#3d1b1b; color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#0f1815; --panel:#18241f; --ink:#e4efeb; --muted:#93a8a1; --line:#2c3d37;
+  --accent:#5fa392; --accent-ink:#08130f;
+  --good:#6fcf76; --warn:#f0b24a; --bad:#ff7b7b; --good-bg:#183422; --warn-bg:#3a2d10; --bad-bg:#3d1b1b; color-scheme:dark;}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font);font-size:15px;line-height:1.45}
+h1,h2,h3{margin:0;text-wrap:balance}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+header{background:var(--accent);color:var(--accent-ink);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center}
+header h1{font-size:17px;font-weight:600;letter-spacing:.02em}
+nav{display:flex;flex-wrap:wrap;gap:4px}
+nav a{color:var(--accent-ink);text-decoration:none;padding:6px 12px;border-radius:6px;opacity:.85;font-weight:500}
+nav a[aria-current="page"]{background:rgba(255,255,255,.2);opacity:1}
+.clock{margin-left:auto;font-family:var(--mono);font-size:13px}
+main{max-width:1180px;margin:0 auto;padding:16px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}
+.bar h2{font-size:19px;margin-right:auto}
+.btn{border:1px solid var(--line);background:var(--panel);padding:7px 13px;border-radius:6px;cursor:pointer;font-weight:500}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.btn.danger{background:var(--bad);color:#fff;border-color:var(--bad)}
+.btn.sm{padding:4px 9px;font-size:13px}
+.notice{border:1px solid var(--line);background:var(--panel);border-left:4px solid var(--warn);padding:10px 12px;border-radius:6px;margin-bottom:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.notice.ok{border-left-color:var(--good)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;border-top:4px solid var(--good);min-width:0}
+.card.amber{border-top-color:var(--warn)} .card.red{border-top-color:var(--bad)} .card.hold{border-top-color:var(--muted)}
+.card .top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.tno{font-family:var(--mono);font-weight:600;font-size:15px;overflow-wrap:anywhere}
+.sub{color:var(--muted);font-size:13px}
+.pill{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;font-weight:600;background:var(--line);color:var(--ink);white-space:nowrap}
+.pill.good{background:var(--good-bg);color:var(--good)} .pill.warn{background:var(--warn-bg);color:var(--warn)} .pill.bad{background:var(--bad-bg);color:var(--bad)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:8px 0;font-size:14px}
+.kv dt{color:var(--muted)} .kv dd{margin:0;overflow-wrap:anywhere}
+.big{font-family:var(--mono);font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.meters{display:flex;gap:18px;flex-wrap:wrap;margin:6px 0 8px}
+.meter small{display:block;color:var(--muted);font-size:12px}
+.actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+details{margin-top:8px;font-size:13px;color:var(--muted)} details ul{margin:6px 0 0;padding-left:18px}
+form.f{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+label{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--muted);font-weight:500}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;color:var(--ink);min-width:0;width:100%}
+textarea{min-height:110px;font-family:var(--mono);font-size:13px}
+.span{grid-column:1/-1}
+.tablewrap{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th{background:var(--accent);color:var(--accent-ink);text-align:left;padding:7px 8px;font-weight:600;vertical-align:bottom}
+td{padding:6px 8px;border-top:1px solid var(--line);white-space:nowrap}
+td.wrap{white-space:normal;min-width:160px}
+.b{font-weight:700;text-align:center;color:#fff}
+.b.br{background:var(--bad)} .b.nb{background:var(--good)}
+.sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 14px}
+.sum div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 12px}
+.sum small{color:var(--muted);display:block;font-size:12px}
+.sum b{font-family:var(--mono);font-size:20px}
+h3{font-size:15px;margin:18px 0 8px}
+.empty{padding:26px;text-align:center;color:var(--muted);background:var(--panel);border:1px dashed var(--line);border-radius:8px}
+#alarm{position:fixed;inset:0;background:rgba(150,15,15,.96);color:#fff;display:none;align-items:center;justify-content:center;z-index:50;padding:20px;text-align:center}
+#alarm.on{display:flex;animation:flash 1s steps(2) infinite}
+@keyframes flash{50%{background:rgba(90,0,0,.97)}}
+@media (prefers-reduced-motion:reduce){#alarm.on{animation:none}}
+#alarm .box{max-width:460px}
+#alarm h2{font-size:30px;margin-bottom:6px}
+#alarm .btn{font-size:17px;padding:11px 20px}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);padding:18px;max-width:430px;width:calc(100% - 32px)}
+dialog::backdrop{background:rgba(0,0,0,.5)}
+dialog form{display:grid;gap:12px}
+.preview{padding:9px 11px;border-radius:6px;font-weight:600}
+.preview.good{background:var(--good-bg);color:var(--good)} .preview.bad{background:var(--bad-bg);color:var(--bad)}
+.err{color:var(--bad);font-size:13px}
+.ok{color:var(--good)} .mis{color:var(--bad)}
+.rep .d,.rep .t{display:block}.rep .t{color:var(--muted)}
+.rep td.k{font-weight:600}
+.rep th,.rep td{padding:6px 6px;font-size:12.5px}.rep td.wrap{min-width:110px}
+@media (max-width:700px){
+  .rep thead{display:none}.rep,.rep tbody{display:block}
+  .rep tr{display:block;padding:8px 10px;border-top:1px solid var(--line)}
+  .rep tr:first-child{border-top:0}
+  .rep td{display:flex;justify-content:space-between;gap:14px;border:0;padding:2px 0;white-space:normal;min-width:0;text-align:right}
+  .rep td::before{content:attr(data-label);color:var(--muted);text-align:left;flex:none}
+  .rep td:empty{display:none}
+  .rep .dt{display:block}.rep .d,.rep .t{display:inline}.rep .d::after{content:" "}
+  .rep td.b{margin-top:6px;padding:5px;justify-content:center}.rep td.b::before{display:none}
+}
+@media (max-width:480px){.big{font-size:19px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>NOC TICKET ALARM · prototype</h1>
+  <nav id="nav" aria-label="Sections">
+    <a href="#board" data-v="board">Board</a>
+    <a href="#search" data-v="search">Search</a>
+    <a href="#new" data-v="new">New ticket</a>
+    <a href="#reports" data-v="reports">Reports</a>
+    <a href="#samples" data-v="samples">Sample check</a>
+    <a href="#settings" data-v="settings">Settings</a>
+  </nav>
+  <div class="clock" id="clock" aria-label="Current time in Kigali"></div>
+</header>
+<main id="view"></main>
+
+<div id="alarm" role="alertdialog" aria-labelledby="alarmTitle">
+  <div class="box">
+    <h2 id="alarmTitle">Team on the way: time is up</h2>
+    <p id="alarmText" style="font-size:18px"></p>
+    <div class="row" style="justify-content:center">
+      <button class="btn" id="alarmAck">Acknowledge</button>
+      <button class="btn" id="alarmSnooze">Snooze 2 min</button>
+    </div>
+  </div>
+</div>
+
+<dialog id="etaDlg">
+  <form method="dialog" id="etaForm">
+    <h2 id="etaTitle" style="font-size:18px">Set ETA</h2>
+    <label for="aMin">Team on the way, countdown in minutes from now<input type="number" id="aMin" min="1" max="600" required></label>
+    <div class="sub" id="aAt" aria-live="polite"></div>
+    <div class="err" id="aErr" role="alert"></div>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" id="aCancel">Cancel</button><button type="submit" class="btn primary">Save ETA</button></div>
+  </form>
+</dialog>
+
+<dialog id="editDlg">
+  <form method="dialog" id="editForm">
+    <h2 id="editTitle" style="font-size:18px">Edit ticket</h2>
+    <label for="e_area">Affected area<input id="e_area"></label>
+    <label for="e_impact">Impact<input id="e_impact"></label>
+    <label for="e_contact">Contact number<input id="e_contact"></label>
+    <label for="e_domain">Customer login ID<input id="e_domain"></label>
+    <label for="e_group">Assignment group<input id="e_group"></label>
+    <label for="e_start">Time created by Veriboard<input type="datetime-local" id="e_start" required></label>
+    <label for="e_rec">Time received<input type="datetime-local" id="e_rec" required></label>
+    <div class="sub">Changing the received time changes the SLA clock. Every edit is written to the ticket history.</div>
+    <div class="err" id="eeErr" role="alert"></div>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn" id="eeCancel">Cancel</button><button type="submit" class="btn primary">Save changes</button></div>
+  </form>
+</dialog>
+
+<dialog id="etrDlg">
+  <form method="dialog" id="etrForm">
+    <h2 id="etrTitle" style="font-size:18px">Set ETR</h2>
+    <label for="eMin">Restoration expected in (minutes from now)<input type="number" id="eMin" min="1" max="1440" value="60" required></label>
+    <div class="sub" id="eAt" aria-live="polite"></div>
+    <label for="eReason">Reason for the restoration plan
+      <select id="eReason">
+        <option value="">Choose a reason</option>
+        <option>Fiber repair or splicing</option><option>Waiting for customer access</option>
+        <option>Power restoration</option><option>Equipment replacement (ONT, router)</option>
+        <option>Port or OLT reconfiguration</option><option>Assistance from the BO</option>
+        <option value="__other">Other (type below)</option>
+      </select></label>
+    <label for="eOther">Other reason<input id="eOther" placeholder="Describe the reason"></label>
+    <div class="err" id="eErr" role="alert"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" class="btn" id="eCancel">Cancel</button>
+      <button type="submit" class="btn primary">Save ETR</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="closeDlg">
+  <form method="dialog" id="closeForm">
+    <h2 id="closeTitle" style="font-size:18px">Service restored</h2>
+    <label for="cRestored">Time service restored (Kigali time)<input type="datetime-local" id="cRestored" required></label>
+    <div id="cPreview" class="preview good" aria-live="polite"></div>
+    <label for="cRest">Reason for restoration (what restored the service, required)
+      <select id="cRest">
+        <option value="">Choose a reason</option>
+        <option>Fiber repaired or spliced</option><option>Customer power restored</option>
+        <option>ONT or router replaced</option><option>Port or OLT reconfigured</option>
+        <option>Access granted to the site</option><option>Customer equipment fixed</option>
+        <option value="__other">Other (type below)</option>
+      </select></label>
+    <label for="cRestOther">Other restoration reason<input id="cRestOther" placeholder="Describe what restored the service"></label>
+    <div id="cReasonBox" hidden>
+      <label for="cReason">Reason for breach (required)
+        <select id="cReason">
+          <option value="">Choose a reason</option>
+          <option>Client does not pick up phone</option><option>Fiber cut</option>
+          <option>Assistance from the BO</option><option>Access blocked</option>
+          <option>Power outage</option><option value="__other">Other (type below)</option>
+        </select></label>
+      <label for="cOther" style="margin-top:8px">Other reason<input id="cOther" placeholder="Describe the reason"></label>
+    </div>
+    <div class="err" id="cErr" role="alert"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" class="btn" id="cCancel">Cancel</button>
+      <button type="submit" class="btn primary" id="cSave">Close ticket</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+/* ===== Time: all rules run in Kigali time (UTC+2, no daylight saving). Timestamps are stored as UTC milliseconds. ===== */
+const OFF = 2 * 3600e3, MIN = 60e3;
+const p2 = n => String(n).padStart(2, '0');
+const kig = ms => new Date(ms + OFF);
+const fmtDT = ms => { if (ms == null) return ''; const k = kig(ms); return `${p2(k.getUTCDate())}/${p2(k.getUTCMonth()+1)}/${k.getUTCFullYear()} ${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
+const fmtHM = ms => { const k = kig(ms); return `${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
+const toInput = ms => { const k = kig(ms); return `${k.getUTCFullYear()}-${p2(k.getUTCMonth()+1)}-${p2(k.getUTCDate())}T${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
+const fromInput = s => { const m = /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)/.exec(s || ''); return m ? Date.UTC(+m[1], m[2]-1, +m[3], +m[4], +m[5]) - OFF : null; };
+const dayKey = ms => toInput(ms).slice(0, 10);
+const dayStart = key => { const [y, m, d] = key.split('-').map(Number); return Date.UTC(y, m-1, d) - OFF; };
+const hm = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
+const durHM = min => { const s = min < 0 ? '-' : ''; min = Math.abs(Math.round(min)); return `${s}${Math.floor(min/60)}:${p2(min%60)}`; };
+const durLong = min => `${Math.floor(min/60)} hr ${p2(min%60)} min`;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+/* ===== State ===== */
+const KEY = 'noc_proto_v1';
+let S = { settings: { limit: 120, ws: '07:00', we: '18:00', eta: 50 }, tickets: [], next: 1, range: null };
+try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(S, JSON.parse(raw)); } catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+const byId = id => S.tickets.find(t => t.id === id);
+const logEv = (t, a, n, when) => t.events.push({ t: when ?? Date.now(), a, n: n || '' });
+
+/* ===== SLA rules (same as noc_core.py, which matched all six sheet rows) ===== */
+function nightRule(ms) {
+  const ws = hm(S.settings.ws), we = hm(S.settings.we);
+  const k = kig(ms), mins = k.getUTCHours() * 60 + k.getUTCMinutes();
+  const base = dayStart(dayKey(ms));
+  if (mins >= we) return base + 86400e3 + ws * MIN;   // after closing: next morning
+  if (mins < ws) return base + ws * MIN;              // before opening: same morning
+  return ms;
+}
+function holdMinutes(t, until) {
+  let sum = 0;
+  for (const h of t.holds) {
+    if (h.override != null) { sum += h.override; continue; }
+    const end = h.e ?? until;
+    if (end != null) sum += Math.floor((end - h.s) / MIN);
+  }
+  return sum;
+}
+function calcSLA(t, restored, held) {
+  const clock = nightRule(t.received);
+  const wastage = Math.max(0, Math.floor((clock - nightRule(t.start)) / MIN));
+  const mttr = Math.floor((restored - clock) / MIN) - held;
+  return { clock, wastage, mttr, breach: mttr > S.settings.limit };
+}
+function slaLeftMin(t, now) {                       // minutes of SLA left right now (can go negative)
+  const clock = nightRule(t.received);
+  const elapsed = Math.floor((now - clock) / MIN) - holdMinutes(t, now);
+  return S.settings.limit - Math.max(0, elapsed);
+}
+
+/* ===== Tickets ===== */
+function addTicket(f, when) {
+  const t = Object.assign({ id: S.next++, status: 'open', eta: null, holds: [], events: [], restored: null }, f);
+  logEv(t, 'created', '', when ?? t.received); S.tickets.push(t); save(); return t;
+}
+function startEta(t, minutes, edited) { t.eta = { endsAt: Date.now() + minutes * MIN, minutes, state: 'running' }; logEv(t, edited ? 'ETA edited' : 'team on the way', `${minutes} min countdown`); save(); }
+function startHold(t, when, reason, override) { t.holds.push({ s: when, e: null, reason, override: override ?? null }); t.status = 'on_hold'; logEv(t, 'hold', reason, when); save(); }
+function resumeHold(t, when) { const h = t.holds.find(x => x.e == null); if (h) h.e = when; t.status = 'open'; logEv(t, 'resume', '', when); save(); }
+function startEtr(t, minutes, reason) {
+  t.etr = { endsAt: Date.now() + minutes * MIN, minutes, reason, state: 'running' };
+  logEv(t, 'ETR set', `${minutes} min · ${reason}`); save();
+}
+function closeTicket(t, restored, reason, restReason) {
+  t.holds.forEach(h => { if (h.e == null) h.e = restored; });
+  if (t.eta && t.eta.state === 'running') t.eta.state = 'cancelled';
+  if (t.etr && t.etr.state === 'running') t.etr.state = 'cancelled';
+  const held = holdMinutes(t, restored), r = calcSLA(t, restored, held);
+  Object.assign(t, { status: 'restored', restored, clock: r.clock, wastage: r.wastage, held, mttr: r.mttr, breach: r.breach, reason: reason || '', restReason: restReason || '', reportDate: dayKey(restored) });
+  logEv(t, 'restored', `MTTR ${durLong(Math.max(r.mttr,0))}, ${r.breach ? 'BREACH' : 'NON BREACH'}${restReason ? ' · restored by: ' + restReason : ''}`, restored); save(); return r;
+}
+
+/* ===== Alarm ===== */
+let audio = null, beepTimer = null, alarmTicket = null, alarmKind = "eta";
+function enableAudio() { try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {} render(); }
+function beep() {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = 'square'; o.frequency.value = 880; g.gain.value = Math.min(1, .25 * vol()); o.connect(g); g.connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + .35);
+}
+/* ----- alarm sound: loud beep, or the user's own voice (recorded or uploaded), boosted and compressed ----- */
+const VKEY = 'noc_voice_v1'; let voiceData = null, voiceBuf = null, voiceSrc = null, voiceTimer = null;
+try { voiceData = localStorage.getItem(VKEY); } catch (e) {}
+const vol = () => S.settings.vol || 3;
+const useVoice = () => S.settings.sound === 'voice' && !!voiceData;
+const alarmOn = () => document.getElementById('alarm').classList.contains('on');
+async function loadVoice() {
+  if (voiceBuf) return voiceBuf; if (!audio || !voiceData) return null;
+  try { const bin = atob(voiceData.split(',')[1]), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    voiceBuf = await audio.decodeAudioData(u8.buffer); } catch (e) { voiceBuf = null; }
+  return voiceBuf;
+}
+function playBuf(b) {
+  const src = audio.createBufferSource(), g = audio.createGain(), c = audio.createDynamicsCompressor();
+  g.gain.value = vol(); c.threshold.value = -18; c.knee.value = 12; c.ratio.value = 12; c.attack.value = .003; c.release.value = .15;
+  src.buffer = b; src.connect(g); g.connect(c); c.connect(audio.destination); src.start(); return src;
+}
+function beepLoop() { beep(); beepTimer = setInterval(beep, 700); }
+/* ----- spoken announcement (browser speech): ticket, area and what to do ----- */
+let announceTimer = null;
+const speakOn = () => S.settings.speak !== false && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+function speakNow(done) {
+  let fired = false; const fin = () => { if (!fired) { fired = true; done && done(); } };
+  if (!speakOn()) { fin(); return; }
+  try {
+    const title = document.getElementById('alarmTitle').textContent, body = document.getElementById('alarmText').textContent;
+    const u = new SpeechSynthesisUtterance(`Alarm. ${title}. ${body}`.replace(/(\w)-(\w)/g, '$1 $2').replace(/\s·\s/g, ', '));
+    u.volume = 1; u.rate = 0.95; u.onend = fin; u.onerror = fin;
+    speechSynthesis.cancel(); speechSynthesis.speak(u); setTimeout(fin, 9000);   // never wait longer than 9 s for the sound to start
+  } catch (e) { fin(); }
+}
+function startSound() {
+  stopSound();
+  if (speakOn()) { announceTimer = setInterval(() => { if (alarmOn() && !speechSynthesis.speaking) speakNow(); }, 20000); speakNow(() => { if (alarmOn()) playLoop(); }); }
+  else playLoop();
+}
+function playLoop() {
+  if (audio && useVoice()) {
+    loadVoice().then(b => {
+      if (!alarmOn()) return;
+      if (!b) { beepLoop(); return; }
+      const loop = () => { if (!alarmOn()) return; voiceSrc = playBuf(b); voiceSrc.onended = () => { voiceTimer = setTimeout(loop, 800); }; };
+      loop();
+    });
+  } else beepLoop();
+}
+function stopSound() { clearInterval(announceTimer); try { 'speechSynthesis' in window && speechSynthesis.cancel(); } catch (e) {} clearInterval(beepTimer); clearTimeout(voiceTimer); try { voiceSrc && voiceSrc.stop(); } catch (e) {} voiceSrc = null; }
+function ensureAudio() { try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {} }
+
+function showAlarm(t, text, kind) {
+  alarmTicket = t ? t.id : null; alarmKind = kind || 'eta';
+  document.getElementById('alarmTitle').textContent = alarmKind === 'etr' ? 'ETR reached: service not yet restored' : 'Team on the way: time is up';
+  document.getElementById('alarmText').textContent = text || (t ? `${t.no}${t.area ? ' · ' + t.area : ''}. ${alarmKind === 'etr' ? 'The estimated restoration time has passed. Update the ETR or close the ticket.' : 'Call the field team and confirm they are on site.'}` : '');
+  document.getElementById('alarm').classList.add('on');
+  startSound();
+  if (navigator.vibrate) try { navigator.vibrate([400, 200, 400]); } catch (e) {}
+}
+function hideAlarm() { document.getElementById('alarm').classList.remove('on'); stopSound(); }
+document.getElementById('alarmAck').onclick = () => {
+  const t = byId(alarmTicket), o = t && (alarmKind === 'etr' ? t.etr : t.eta); if (o) { o.state = 'acknowledged'; logEv(t, alarmKind.toUpperCase() + ' alarm acknowledged'); save(); }
+  hideAlarm(); render();
+};
+document.getElementById('alarmSnooze').onclick = () => {
+  const t = byId(alarmTicket), o = t && (alarmKind === 'etr' ? t.etr : t.eta); if (o) { o.state = 'running'; o.endsAt = Date.now() + 2 * MIN; logEv(t, alarmKind.toUpperCase() + ' alarm snoozed', '2 min'); save(); }
+  hideAlarm(); render();
+};
+
+/* ===== Views ===== */
+const view = document.getElementById('view');
+let current = 'board';
+function route() {
+  const h = location.hash.slice(1); current = ['board','search','new','reports','samples','settings'].includes(h) ? h : 'board';
+  render();
+}
+window.addEventListener('hashchange', route);
+function render() { ({ board: vBoard, search: vSearch, new: vNew, reports: vReports, samples: vSamples, settings: vSettings })[current](); document.querySelectorAll('nav a').forEach(a => a.setAttribute('aria-current', a.dataset.v === current ? 'page' : 'false')); tick(); }
+
+const sel = new Set();
+function toggleSel(id, on) { on ? sel.add(id) : sel.delete(id); const b = document.getElementById('bulkBtn'); if (b) b.textContent = `Set ETA for selected (${[...sel].filter(i => { const t = byId(i); return t && t.status !== 'restored'; }).length})`; }
+function selectAll(on) { S.tickets.filter(t => t.status !== 'restored').forEach(t => on ? sel.add(t.id) : sel.delete(t.id)); vBoard(); tick(); }
+function bulkEta() {
+  const m = parseInt(document.getElementById('bulkEta').value, 10), msg = document.getElementById('bulkMsg');
+  const ts = [...sel].map(byId).filter(t => t && t.status !== 'restored');
+  if (!(m > 0)) { msg.textContent = 'Enter the ETA minutes.'; return; }
+  if (!ts.length) { msg.textContent = 'Tick at least one ticket first.'; return; }
+  const todo = ts.filter(t => !t.eta); todo.forEach(t => startEta(t, m)); sel.clear();
+  vBoard(); tick(); document.getElementById('bulkMsg').textContent = `ETA ${m} min started on ${todo.length} ticket(s)${ts.length > todo.length ? `; ${ts.length - todo.length} already had an ETA` : ''}.`;
+}
+function vBoard() {
+  const open = S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now()));
+  const now = Date.now(), closedToday = S.tickets.filter(t => t.status === 'restored' && t.reportDate === dayKey(now));
+  let h = `<div class="bar"><h2>Board</h2><span class="sub">${open.length} open · ${closedToday.length} closed today</span>
+    ${open.length ? `<input type="search" id="bq" placeholder="Filter open tickets" aria-label="Filter open tickets" value="${esc(boardQ)}" style="width:min(240px,100%)">` : ''}
+    <button class="btn primary" onclick="location.hash='new'">New ticket</button></div>`;
+  if (!audio) h += `<div class="notice"><span>The alarm sound needs one tap to switch on in this browser.</span><button class="btn sm" onclick="enableAudio()">Enable alarm</button></div>`;
+  else h += `<div class="notice ok"><span>Alarm sound is on.</span><button class="btn sm" onclick="showAlarm(null,'This is a test alarm.')">Test it</button></div>`;
+  if (!open.length) h += `<div class="empty">No open tickets. <a href="#new">Add a ticket</a>, or load the six sheet rows on the <a href="#samples">Sample check</a> page.</div>`;
+  else {
+    h += `<div class="notice" style="border-left-color:var(--accent)"><span class="row"><b>Several tickets:</b>
+      <button class="btn sm" onclick="selectAll(true)">Select all</button><button class="btn sm" onclick="selectAll(false)">Clear</button>
+      <label style="flex-direction:row;align-items:center;gap:5px">ETA min <input type="number" id="bulkEta" min="1" max="600" value="${S.settings.eta}" style="width:70px"></label>
+      <button class="btn sm primary" id="bulkBtn" onclick="bulkEta()">Set ETA for selected (${open.filter(t => sel.has(t.id)).length})</button></span><span class="sub" id="bulkMsg" role="status"></span></div>`;
+    h += `<div class="grid" id="grid">${gridHTML()}</div>`;
+  }
+  view.innerHTML = h;
+  const bq = document.getElementById('bq');
+  if (bq) bq.oninput = () => { boardQ = bq.value; document.getElementById('grid').innerHTML = gridHTML(); tick(); };
+}
+let boardQ = '';
+function matches(t, q) {
+  const hay = [t.no, t.area, t.impact, t.contact, t.domain, t.group, t.status.replace('_', ' '), t.reason, t.restReason, t.etr && t.etr.reason, fmtDT(t.received), t.breach == null ? '' : (t.breach ? 'breach' : 'non breach')].join(' ').toLowerCase();
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+}
+function openSorted() { return S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now())); }
+function gridHTML() {
+  const list = openSorted().filter(t => matches(t, boardQ));
+  return list.length ? list.map(card).join('') : `<div class="empty" style="grid-column:1/-1">No open ticket matches "${esc(boardQ)}". <a href="#search">Search all tickets, including closed ones</a>.</div>`;
+}
+
+/* ===== Search tab: all tickets, open and closed ===== */
+let sq = '', sStatus = 'all';
+function vSearch() {
+  view.innerHTML = `<div class="bar"><h2>Search tickets</h2><button class="btn primary" onclick="location.hash='new'">New ticket</button></div>
+  <div class="row" style="margin-bottom:12px">
+    <input type="search" id="sq" placeholder="Ticket ID, area, customer ID, phone, impact, reason" aria-label="Search tickets" value="${esc(sq)}" style="flex:1 1 280px">
+    <select id="sStatus" aria-label="Status" style="width:auto"><option value="all">All tickets</option><option value="open">Open</option><option value="on_hold">On hold</option><option value="restored">Closed</option></select>
+  </div><div id="res"></div>`;
+  const i = document.getElementById('sq'), st = document.getElementById('sStatus'); st.value = sStatus;
+  i.oninput = () => { sq = i.value; paintResults(); }; st.onchange = () => { sStatus = st.value; paintResults(); };
+  paintResults(); i.focus();
+}
+function closedCard(t) {
+  return `<article class="card hold" style="border-top-color:${t.breach ? 'var(--bad)' : 'var(--good)'}">
+    <div class="top"><div><div class="tno">${esc(t.no)}</div><div class="sub">${esc(t.area || 'No area')} · ${esc(t.impact || 'No impact given')}</div></div>
+      <span class="pill ${t.breach ? 'bad' : 'good'}">${t.breach ? 'BREACH' : 'NON BREACH'}</span></div>
+    <dl class="kv"><dt>Received</dt><dd>${fmtDT(t.received)}</dd><dt>Restored</dt><dd>${fmtDT(t.restored)}</dd>
+      <dt>MTTR</dt><dd>${durLong(Math.max(t.mttr, 0))}${t.held ? ` (held ${t.held} min)` : ''}</dd>
+      <dt>Restored by</dt><dd>${esc(t.restReason || 'not recorded')}</dd>${t.reason ? `<dt>Breach reason</dt><dd>${esc(t.reason)}</dd>` : ''}
+      ${t.contact ? `<dt>Contact</dt><dd>${esc(t.contact)}</dd>` : ''}${t.domain ? `<dt>Customer ID</dt><dd>${esc(t.domain)}</dd>` : ''}</dl>
+    <div class="sub">Closed and locked. Only a supervisor can correct it.</div>
+    <details><summary>History (${t.events.length})</summary><ul>${t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}</li>`).join('')}</ul></details></article>`;
+}
+function paintResults() {
+  const el = document.getElementById('res'); if (!el) return;
+  let list = S.tickets.filter(t => matches(t, sq));
+  if (sStatus === 'open') list = list.filter(t => t.status === 'open'); else if (sStatus !== 'all') list = list.filter(t => t.status === sStatus);
+  const op = list.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now()));
+  const cl = list.filter(t => t.status === 'restored').sort((a, b) => b.restored - a.restored);
+  const all = op.concat(cl).slice(0, 60);
+  el.innerHTML = `<p class="sub" role="status">${list.length} ticket(s) found${list.length > 60 ? ', showing the first 60' : ''}${sq ? ` for "${esc(sq)}"` : ''}.</p>` +
+    (all.length ? `<div class="grid">${all.map(t => t.status === 'restored' ? closedCard(t) : card(t)).join('')}</div>` : `<div class="empty">No ticket found. Check the spelling, or <a href="#new">add it as a new ticket</a>.</div>`);
+  tick();
+}
+
+/* ETA and edit dialogs */
+const etaDlg = document.getElementById('etaDlg'); let etaId = null;
+function actEtaDlg(id) {
+  etaId = id; const t = byId(id);
+  document.getElementById('etaTitle').textContent = `${t.eta ? 'Edit' : 'Set'} ETA: ${t.no}`;
+  document.getElementById('aMin').value = (t.eta && t.eta.minutes) || S.settings.eta; document.getElementById('aErr').textContent = ''; updEtaAt(); etaDlg.showModal();
+}
+function updEtaAt() { const m = parseInt(document.getElementById('aMin').value, 10); document.getElementById('aAt').textContent = m > 0 ? `Team due ${fmtDT(Date.now() + m * MIN)} (Kigali time). The countdown restarts from now.` : ''; }
+document.getElementById('aMin').addEventListener('input', updEtaAt);
+document.getElementById('aCancel').onclick = () => etaDlg.close();
+document.getElementById('etaForm').addEventListener('submit', e => {
+  e.preventDefault(); const m = parseInt(document.getElementById('aMin').value, 10);
+  if (!(m > 0)) { document.getElementById('aErr').textContent = 'Enter the minutes.'; return; }
+  const t = byId(etaId); startEta(t, m, !!t.eta); etaDlg.close(); render();
+});
+const editDlg = document.getElementById('editDlg'); let editId = null;
+function actEdit(id) {
+  editId = id; const t = byId(id), $ = x => document.getElementById(x);
+  $('editTitle').textContent = `Edit ticket: ${t.no}`;
+  $('e_area').value = t.area || ''; $('e_impact').value = t.impact || ''; $('e_contact').value = t.contact || ''; $('e_domain').value = t.domain || ''; $('e_group').value = t.group || '';
+  $('e_start').value = toInput(t.start); $('e_rec').value = toInput(t.received); $('eeErr').textContent = ''; editDlg.showModal();
+}
+document.getElementById('eeCancel').onclick = () => editDlg.close();
+document.getElementById('editForm').addEventListener('submit', e => {
+  e.preventDefault(); const t = byId(editId), $ = x => document.getElementById(x);
+  const st = fromInput($('e_start').value), rc = fromInput($('e_rec').value);
+  if (st == null || rc == null) { $('eeErr').textContent = 'Enter both times.'; return; }
+  const next = { area: $('e_area').value.trim(), impact: $('e_impact').value.trim(), contact: $('e_contact').value.trim(), domain: $('e_domain').value.trim(), group: $('e_group').value.trim(), start: st, received: rc };
+  const changed = Object.keys(next).filter(k => (t[k] || '') !== next[k]);
+  Object.assign(t, next); if (changed.length) logEv(t, 'edited', changed.join(', ')); save(); editDlg.close(); render();
+});
+function card(t) {
+  const hist = t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}</li>`).join('');
+  const etaBtn = !t.eta ? `<span class="row"><label style="flex-direction:row;align-items:center;gap:5px">min <input type="number" min="1" max="600" value="${S.settings.eta}" id="eta${t.id}" style="width:64px"></label>
+      <button class="btn sm primary" onclick="actEta(${t.id})">Set ETA: team on the way</button></span>` : `<button class="btn sm" onclick="actEtaDlg(${t.id})">Edit ETA</button>`;
+  const etrBtn = `<button class="btn sm primary" onclick="actEtr(${t.id})">${t.etr ? 'Update ETR' : 'Set ETR'}</button>`;
+  const holdBtn = t.status === 'on_hold' ? `<button class="btn sm" onclick="actResume(${t.id})">Resume</button>` : `<span class="row"><input id="hr${t.id}" placeholder="Hold reason" aria-label="Hold reason" style="width:140px;padding:4px 8px"><button class="btn sm" onclick="actHold(${t.id})">Hold</button></span>`;
+  return `<article class="card" id="c${t.id}" data-id="${t.id}">
+    <div class="top"><div><div class="tno"><label style="flex-direction:row;display:inline-flex;gap:7px;align-items:center;color:inherit"><input type="checkbox" style="width:auto" ${sel.has(t.id) ? 'checked' : ''} onchange="toggleSel(${t.id},this.checked)" aria-label="Select ${esc(t.no)}">${esc(t.no)}</label></div><div class="sub">${esc(t.area || 'No area')} · ${esc(t.impact || 'No impact given')}</div></div>
+      <span class="pill" data-pill="${t.id}"></span></div>
+    <div class="meters">
+      <div class="meter"><small>SLA time left</small><span class="big" data-sla="${t.id}"></span></div>
+      <div class="meter"><small>ETA · team on the way</small><span class="big" data-eta="${t.id}"></span></div>
+      <div class="meter"><small>ETR · restoration</small><span class="big" data-etr="${t.id}"></span></div>
+    </div>
+    <dl class="kv">
+      <dt>Received</dt><dd>${fmtDT(t.received)}</dd><dt>Clock starts</dt><dd>${fmtDT(nightRule(t.received))}</dd>
+      ${t.etr ? `<dt>ETR at</dt><dd>${fmtHM(t.etr.endsAt)} · ${esc(t.etr.reason)}</dd>` : ''}
+      ${t.contact ? `<dt>Contact</dt><dd>${esc(t.contact)}</dd>` : ''}${t.domain ? `<dt>Customer ID</dt><dd>${esc(t.domain)}</dd>` : ''}
+    </dl>
+    <div class="actions">${etaBtn}${etrBtn}${holdBtn}<button class="btn sm" onclick="actEdit(${t.id})">Edit ticket</button><button class="btn sm danger" onclick="actClose(${t.id})">Service restored</button></div>
+    <details><summary>History (${t.events.length})</summary><ul>${hist}</ul></details>
+  </article>`;
+}
+function actEta(id) { const t = byId(id), m = parseInt(document.getElementById('eta' + id).value, 10); if (!(m > 0)) return; startEta(t, m); render(); }
+function actHold(id) { const r = document.getElementById('hr' + id).value.trim() || 'Customer unreachable'; startHold(byId(id), Date.now(), r); render(); }
+function actResume(id) { resumeHold(byId(id), Date.now()); render(); }
+
+/* ETR dialog */
+const etrDlg = document.getElementById('etrDlg'); let etrId = null;
+function actEtr(id) {
+  etrId = id; const t = byId(id);
+  document.getElementById('etrTitle').textContent = `${t.etr ? 'Update' : 'Set'} ETR: ${t.no}`;
+  document.getElementById('eMin').value = 60; document.getElementById('eReason').value = ''; document.getElementById('eOther').value = ''; document.getElementById('eErr').textContent = '';
+  updEtrAt(); etrDlg.showModal();
+}
+function updEtrAt() { const m = parseInt(document.getElementById('eMin').value, 10); document.getElementById('eAt').textContent = m > 0 ? `ETR will be ${fmtDT(Date.now() + m * MIN)} (Kigali time)` : ''; }
+document.getElementById('eMin').addEventListener('input', updEtrAt);
+document.getElementById('eCancel').onclick = () => etrDlg.close();
+document.getElementById('etrForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const m = parseInt(document.getElementById('eMin').value, 10), sel = document.getElementById('eReason').value, err = document.getElementById('eErr');
+  const reason = sel === '__other' ? document.getElementById('eOther').value.trim() : sel;
+  if (!(m > 0)) { err.textContent = 'Enter the minutes until restoration.'; return; }
+  if (!reason) { err.textContent = 'Choose or type the reason.'; return; }
+  startEtr(byId(etrId), m, reason); etrDlg.close(); render();
+});
+
+/* close dialog */
+const dlg = document.getElementById('closeDlg'); let closingId = null;
+function actClose(id) {
+  closingId = id; const t = byId(id);
+  document.getElementById('closeTitle').textContent = `Service restored: ${t.no}`;
+  document.getElementById('cRestored').value = toInput(Date.now());
+  document.getElementById('cReason').value = ''; document.getElementById('cOther').value = ''; document.getElementById('cErr').textContent = '';
+  document.getElementById('cRestOther').value = '';
+  const rs = document.getElementById('cRest'); rs.value = (t.etr && [...rs.options].some(o => o.value === t.etr.reason || o.text === t.etr.reason)) ? t.etr.reason : '';
+  updClosePreview(); dlg.showModal();
+}
+function updClosePreview() {
+  const t = byId(closingId), r = fromInput(document.getElementById('cRestored').value), box = document.getElementById('cPreview');
+  if (r == null) { box.textContent = ''; return; }
+  const held = holdMinutes(t.holds.some(h => h.e == null) ? { holds: t.holds.map(h => ({ ...h, e: h.e ?? r })) } : t, r);
+  const c = calcSLA(t, r, held);
+  box.className = 'preview ' + (c.breach ? 'bad' : 'good');
+  box.textContent = `MTTR ${durLong(Math.max(c.mttr, 0))} · ${c.breach ? 'BREACH' : 'NON BREACH'} (limit ${durLong(S.settings.limit)})`;
+  document.getElementById('cReasonBox').hidden = !c.breach;
+}
+document.getElementById('cRestored').addEventListener('input', updClosePreview);
+document.getElementById('cCancel').onclick = () => dlg.close();
+document.getElementById('closeForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const t = byId(closingId), r = fromInput(document.getElementById('cRestored').value), err = document.getElementById('cErr');
+  if (r == null) { err.textContent = 'Enter the restored time.'; return; }
+  if (r < t.received) { err.textContent = 'Restored time cannot be before the time received.'; return; }
+  const held = holdMinutes({ holds: t.holds.map(h => ({ ...h, e: h.e ?? r })) }, r), c = calcSLA(t, r, held);
+  let reason = '';
+  if (c.breach) {
+    const sel = document.getElementById('cReason').value;
+    reason = sel === '__other' ? document.getElementById('cOther').value.trim() : sel;
+    if (!reason) { err.textContent = 'This ticket is a breach. Choose or type a reason.'; return; }
+  }
+  const rsel = document.getElementById('cRest').value, restReason = rsel === '__other' ? document.getElementById('cRestOther').value.trim() : rsel;
+  if (!restReason) { err.textContent = 'Choose or type the reason for restoration.'; return; }
+  closeTicket(t, r, reason, restReason); dlg.close(); render();
+});
+
+/* new ticket */
+function vNew() {
+  view.innerHTML = `<div class="bar"><h2>New ticket</h2><span class="sub">Screenshot reading comes in phase 3. For now, paste the email text or type the fields.</span></div>
+  <form class="f" id="nf">
+    <label class="span" for="paste">Paste the escalation email table (optional)<textarea id="paste" placeholder="Ticket ID   EBU2026xx-xxxxxx&#10;Start Time   28/10/2026 10:50:00&#10;Contact number   07xx xxx xxx&#10;Affected Area / Subscribers   Nyamata&#10;Impact   No Internet"></textarea></label>
+    <div class="span"><button type="button" class="btn" id="fill">Fill the form from the text</button></div>
+    <label for="f_no">Ticket ID<input id="f_no" required></label>
+    <label for="f_start">Time created by Veriboard (Start Time)<input type="datetime-local" id="f_start" required></label>
+    <label for="f_rec">Time received<input type="datetime-local" id="f_rec" required value="${toInput(Date.now())}"></label>
+    <label for="f_area">Affected area<input id="f_area"></label>
+    <label for="f_impact">Impact<input id="f_impact" placeholder="No Internet"></label>
+    <label for="f_contact">Contact number<input id="f_contact"></label>
+    <label for="f_domain">Customer login ID (affected domain)<input id="f_domain"></label>
+    <label for="f_group">Assignment group<input id="f_group" placeholder="DARCOM"></label>
+    <label class="span" for="f_etaOn" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="f_etaOn" style="width:auto" checked> Start the ETA (team on the way) countdown when I save, in minutes:
+      <input type="number" id="f_eta" min="1" max="600" value="${S.settings.eta}" style="width:80px"></label>
+    <div class="err span" id="nErr" role="alert"></div>
+    <div class="span row"><button class="btn primary" type="submit" id="saveGo">Save ticket</button>
+      <button class="btn" type="submit" id="saveMore">Save and add another</button><span class="sub" id="nOk" role="status"></span></div>
+  </form>
+  <h3>Add many tickets at once</h3>
+  <form class="f" id="bf">
+    <label class="span" for="b_list">One ticket per line: ID, area (optional), impact (optional)<textarea id="b_list" placeholder="EBU2026-000101, Nyamata, No Internet&#10;EBU2026-000102, Kicukiro&#10;EBU2026-000103"></textarea></label>
+    <label for="b_start">Time created by Veriboard (same for all)<input type="datetime-local" id="b_start" value="${toInput(Date.now())}" required></label>
+    <label for="b_rec">Time received (same for all)<input type="datetime-local" id="b_rec" value="${toInput(Date.now())}" required></label>
+    <label class="span" for="b_etaOn" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="b_etaOn" style="width:auto" checked> Start the ETA countdown for all of them, in minutes:
+      <input type="number" id="b_eta" min="1" max="600" value="${S.settings.eta}" style="width:80px"></label>
+    <div class="err span" id="bErr" role="alert"></div>
+    <div class="span row"><button class="btn primary" type="submit">Create all tickets</button></div>
+  </form>`;
+  const $ = id => document.getElementById(id);
+  $('fill').onclick = () => {
+    const txt = $('paste').value, grab = (re) => { const m = re.exec(txt); return m ? m[1].trim() : ''; };
+    $('f_no').value = grab(/Ticket\s*ID[^\n\S]*[:\t ]\s*([^\n]+)/i).split(/[\s\/]/)[0] || $('f_no').value;
+    const st = /(\d{1,2})\/(\d{1,2})\/(\d{4})[ T](\d{1,2}):(\d\d)/.exec(grab(/Start\s*Time[^\n\S]*[:\t ]\s*([^\n]+)/i));
+    if (st) $('f_start').value = `${st[3]}-${p2(st[2])}-${p2(st[1])}T${p2(st[4])}:${st[5]}`;
+    $('f_contact').value = grab(/Contact\s*number[^\n\S]*[:\t ]\s*([^\n]+)/i) || $('f_contact').value;
+    $('f_domain').value = grab(/Affected\s*Domain[^\n\S]*[:\t ]\s*([^\n]+)/i) || $('f_domain').value;
+    $('f_group').value = grab(/Assignment\s*Group[^\n\S]*[:\t ]\s*([^\n]+)/i) || $('f_group').value;
+    $('f_impact').value = grab(/Impact[^\n\S]*[:\t ]\s*([^\n]+)/i) || $('f_impact').value;
+    $('f_area').value = grab(/Affected\s*Area[^\n]*?[:\t]\s*([^\n]+)/i) || $('f_area').value;
+  };
+  $('nf').addEventListener('submit', e => {
+    e.preventDefault();
+    const no = $('f_no').value.trim(), s = fromInput($('f_start').value), r = fromInput($('f_rec').value);
+    if (S.tickets.some(t => t.no === no)) { $('nErr').textContent = 'A ticket with this ID already exists.'; return; }
+    if (s == null || r == null) { $('nErr').textContent = 'Enter both times.'; return; }
+    const eta = parseInt($('f_eta').value, 10);
+    const t = addTicket({ no, start: s, received: r, area: $('f_area').value.trim(), impact: $('f_impact').value.trim(), contact: $('f_contact').value.trim(), domain: $('f_domain').value.trim(), group: $('f_group').value.trim() });
+    if ($('f_etaOn').checked && eta > 0) startEta(t, eta);
+    if (e.submitter && e.submitter.id === 'saveMore') {
+      ['f_no', 'f_area', 'f_impact', 'f_contact', 'f_domain', 'paste'].forEach(id => $(id).value = '');
+      $('f_start').value = ''; $('f_rec').value = toInput(Date.now()); $('nErr').textContent = '';
+      $('nOk').textContent = `Saved ${no}${t.eta ? ' with ETA ' + eta + ' min' : ''}. Add the next one.`; $('f_no').focus();
+    } else location.hash = 'board';
+  });
+  $('bf').addEventListener('submit', e => {
+    e.preventDefault();
+    const s = fromInput($('b_start').value), r = fromInput($('b_rec').value), eta = parseInt($('b_eta').value, 10), err = $('bErr');
+    const lines = $('b_list').value.split('\n').map(l => l.trim()).filter(Boolean).map(l => l.split(/[,\t]/).map(x => x.trim()));
+    if (!lines.length) { err.textContent = 'Type at least one ticket ID.'; return; }
+    if (s == null || r == null) { err.textContent = 'Enter both times.'; return; }
+    const seen = new Set(), bad = lines.map(l => l[0]).filter(no => { const d = S.tickets.some(t => t.no === no) || seen.has(no); seen.add(no); return d; });
+    if (bad.length) { err.textContent = `These IDs already exist or are repeated: ${bad.join(', ')}. Fix them and try again.`; return; }
+    lines.forEach(l => { const t = addTicket({ no: l[0], start: s, received: r, area: l[1] || '', impact: l[2] || '' }); if ($('b_etaOn').checked && eta > 0) startEta(t, eta); });
+    location.hash = 'board';
+  });
+}
+
+/* reports */
+function reportData(from, to) {
+  const rows = S.tickets.filter(t => t.status === 'restored' && t.reportDate >= from && t.reportDate <= to).sort((a, b) => a.restored - b.restored);
+  const cutoff = dayStart(to) + 86400e3;
+  const open = S.tickets.filter(t => t.received < cutoff && (t.status !== 'restored' || t.restored >= cutoff)).sort((a, b) => a.received - b.received);
+  const month = to.slice(0, 8) + '01', mtdRows = S.tickets.filter(t => t.status === 'restored' && t.reportDate >= month && t.reportDate <= to);
+  const avg = a => a.length ? a.reduce((s, t) => s + t.mttr, 0) / a.length : 0;
+  return { rows, open, cutoff, avg: avg(rows), mtd: avg(mtdRows), br: rows.filter(t => t.breach).length };
+}
+function vReports() {
+  const today = dayKey(Date.now());
+  if (!S.range) S.range = { from: today, to: today };
+  const { from, to } = S.range, d = reportData(from, to), n = d.rows.length;
+  const head = ['Ticket no','Area','Time created by Veriboard','Time received','Wastage (min)','Time hold','Time resumed','Time held (min)','Time service restored','Reason for restoration','MTTR','Breach / non breach','Reason for breach'];
+  const dt2 = ms => { if (ms == null) return ''; const x = fmtDT(ms).split(' '); return `<span class="dt"><span class="d">${x[0]}</span><span class="t">${x[1]}</span></span>`; };
+  const body = d.rows.map(t => {
+    const hs = t.holds.slice().sort((a, b) => a.s - b.s);
+    return `<tr><td>${esc(t.no)}</td><td>${esc(t.area)}</td><td>${dt2(t.start)}</td><td class="k">${dt2(t.received)}</td><td>${t.wastage}</td>
+      <td>${hs.length ? dt2(hs[0].s) : ''}</td><td>${hs.length ? dt2(hs[hs.length-1].e) : ''}</td><td>${t.held || ''}</td><td class="k">${dt2(t.restored)}</td><td class="wrap">${esc(t.restReason)}</td>
+      <td>${durHM(Math.max(t.mttr,0))}</td><td class="b ${t.breach ? 'br' : 'nb'}">${t.breach ? 'BREACH' : 'NON BREACH'}</td><td class="wrap">${esc(t.reason)}</td></tr>`;
+  }).join('');
+  const openRows = d.open.map(t => {
+    const clock = nightRule(t.received), left = Math.floor((clock + S.settings.limit * MIN - d.cutoff) / MIN);
+    return `<tr><td>${esc(t.no)}</td><td>${esc(t.area)}</td><td>${fmtDT(t.received)}</td><td>${fmtDT(clock)}</td><td>${left > 0 ? durHM(left) : 'SLA passed'}</td></tr>`;
+  }).join('');
+  view.innerHTML = `<div class="bar"><h2>End-of-day report</h2>
+    <label style="flex-direction:row;align-items:center;gap:6px" for="rf">From <input type="date" id="rf" value="${from}" style="width:auto"></label>
+    <label style="flex-direction:row;align-items:center;gap:6px" for="rt">To <input type="date" id="rt" value="${to}" style="width:auto"></label>
+    <button class="btn" id="rToday">Today</button><button class="btn primary" id="rCopy">Copy as CSV</button></div>
+  <div class="sum">
+    <div><small>Tickets closed</small><b>${n}</b></div><div><small>Breaches</small><b>${d.br}</b></div>
+    <div><small>Non breaches</small><b>${n - d.br}</b></div><div><small>Breach rate</small><b>${n ? Math.round(d.br / n * 100) : 0}%</b></div>
+    <div><small>Average MTTR (period)</small><b>${durHM(d.avg)}</b></div><div><small>Month-to-date average</small><b>${durHM(d.mtd)}</b></div>
+  </div>
+  ${n ? `<div class="tablewrap"><table class="rep"><thead><tr>${head.map(x => `<th>${x}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>` : `<div class="empty">No tickets were closed in this period.</div>`}
+  <h3>Tickets still open at the end of the period (SLA time left, holds ignored)</h3>
+  ${d.open.length ? `<div class="tablewrap"><table><thead><tr><th>Ticket no</th><th>Area</th><th>Time received</th><th>SLA clock start</th><th>SLA time left</th></tr></thead><tbody>${openRows}</tbody></table></div>` : `<div class="empty">None.</div>`}
+  <p class="sub" id="csvNote"></p>`;
+  view.querySelectorAll('table.rep tbody tr').forEach(tr => tr.querySelectorAll('td').forEach((td, i) => td.setAttribute('data-label', head[i] || '')));
+  const set = () => { S.range = { from: document.getElementById('rf').value, to: document.getElementById('rt').value }; if (S.range.to < S.range.from) S.range.to = S.range.from; save(); render(); };
+  document.getElementById('rf').onchange = set; document.getElementById('rt').onchange = set;
+  document.getElementById('rToday').onclick = () => { S.range = { from: today, to: today }; save(); render(); };
+  document.getElementById('rCopy').onclick = () => {
+    const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [head.map(q).join(',')].concat(d.rows.map(t => { const hs = t.holds.slice().sort((a, b) => a.s - b.s);
+      return [t.no, t.area, fmtDT(t.start), fmtDT(t.received), t.wastage, hs.length ? fmtDT(hs[0].s) : '', hs.length ? fmtDT(hs[hs.length-1].e) : '', t.held || '', fmtDT(t.restored), t.restReason, durHM(Math.max(t.mttr,0)), t.breach ? 'BREACH' : 'NON BREACH', t.reason].map(q).join(','); })).join('\n');
+    const note = document.getElementById('csvNote');
+    (navigator.clipboard ? navigator.clipboard.writeText(csv) : Promise.reject()).then(() => note.textContent = 'CSV copied. Paste it into Excel.', () => { note.innerHTML = 'Copy blocked here. Select the text below:<br><textarea readonly style="margin-top:6px"></textarea>'; note.querySelector('textarea').value = csv; });
+  };
+}
+
+/* sample check: the six rows from the tracker sheet */
+const SAMPLES = [
+  ['SAMPLE-01','31/07/2026 19:38','31/07/2026 19:43',['01/08/2026 07:00','01/08/2026 07:45',43],'01/08/2026 10:31','Client does not pick up phone',168,true],
+  ['SAMPLE-02','31/07/2026 19:03','31/07/2026 19:06',null,'01/08/2026 09:32','Fiber cut',152,true],
+  ['SAMPLE-03','31/07/2026 18:42','31/07/2026 20:18',null,'01/08/2026 12:16','Assistance from the BO',316,true],
+  ['SAMPLE-04','31/07/2026 18:03','31/07/2026 18:08',null,'01/08/2026 08:33','',93,false],
+  ['SAMPLE-05','31/07/2026 13:22','31/07/2026 13:28',null,'31/07/2026 15:59','Client does not pick up phone',151,true],
+  ['SAMPLE-06','31/07/2026 12:40','31/07/2026 12:43',null,'31/07/2026 13:35','',52,false]];
+const dmy = s => { const m = /(\d+)\/(\d+)\/(\d+) (\d+):(\d+)/.exec(s); return Date.UTC(+m[3], m[2]-1, +m[1], +m[4], +m[5]) - OFF; };
+function vSamples() {
+  view.innerHTML = `<div class="bar"><h2>Sample check</h2><button class="btn primary" id="load">Load the six rows into the board and report</button></div>
+  <p class="sub" style="max-width:70ch">Rebuilds the six rows of the 31/07/2026 and 01/08/2026 tracker sheet and compares every MTTR and breach value with the sheet. Sample 05 uses 13:22 as the creation time, because the sheet's 21/07 is a typing error (a 6 minute wastage means 31/07 13:22). Sample 01 uses the sheet's 43 minutes held instead of end minus start.</p>
+  <div class="tablewrap"><table><thead><tr><th>Row</th><th>Wastage (min)</th><th>Held (min)</th><th>MTTR here</th><th>MTTR in sheet</th><th>Result here</th><th>Result in sheet</th><th>Match</th></tr></thead><tbody>
+  ${SAMPLES.map(s => { const t = { start: dmy(s[1]), received: dmy(s[2]) }, held = s[3] ? s[3][2] : 0, r = calcSLA(t, dmy(s[4]), held), ok = r.mttr === s[6] && r.breach === s[7];
+    return `<tr><td>${s[0]}</td><td>${r.wastage}</td><td>${held}</td><td>${durHM(r.mttr)} (${r.mttr})</td><td>${durHM(s[6])} (${s[6]})</td><td>${r.breach ? 'BREACH' : 'NON BREACH'}</td><td>${s[7] ? 'BREACH' : 'NON BREACH'}</td><td class="${ok ? 'ok' : 'mis'}"><b>${ok ? 'OK' : 'MISMATCH'}</b></td></tr>`; }).join('')}
+  </tbody></table></div>
+  <p class="sub">The check uses your current settings (limit ${durLong(S.settings.limit)}, working hours ${S.settings.ws} to ${S.settings.we}). Change them and watch which rows break.</p>`;
+  document.getElementById('load').onclick = () => {
+    S.tickets = S.tickets.filter(t => !t.no.startsWith('SAMPLE-'));
+    SAMPLES.forEach(s => {
+      const t = addTicket({ no: s[0], start: dmy(s[1]), received: dmy(s[2]), area: 'Sample', impact: 'No Internet' });
+      if (s[3]) { startHold(t, dmy(s[3][0]), 'Customer unreachable', s[3][2]); resumeHold(t, dmy(s[3][1])); }
+      closeTicket(t, dmy(s[4]), s[7] ? s[5] : '', s[7] ? 'Fiber repaired or spliced' : 'Customer power restored');
+    });
+    addTicket({ no: 'SAMPLE-07', start: dmy('01/08/2026 15:10'), received: dmy('01/08/2026 15:15'), area: 'Sample', impact: 'No Internet' });
+    S.range = { from: '2026-07-31', to: '2026-08-01' }; save(); location.hash = 'reports';
+  };
+}
+
+/* settings */
+function vSettings() {
+  const s = S.settings;
+  view.innerHTML = `<div class="bar"><h2>Settings</h2></div>
+  <form class="f" id="sf">
+    <label for="s_limit">Breach limit (minutes)<input type="number" id="s_limit" min="1" value="${s.limit}"></label>
+    <label for="s_eta">Team on the way countdown (minutes)<input type="number" id="s_eta" min="1" value="${s.eta}"></label>
+    <label for="s_ws">Working hours start<input type="time" id="s_ws" value="${s.ws}"></label>
+    <label for="s_we">Working hours end (assumed 18:00, to confirm)<input type="time" id="s_we" value="${s.we}"></label>
+    <div class="span row"><button class="btn primary" type="submit">Save settings</button><span id="sOk" class="sub" role="status"></span></div>
+  </form>
+  <h3>Alarm sound</h3>
+  <div class="f" id="sound">
+    <label for="s_sound">Sound that rings<select id="s_sound"><option value="beep">Loud beep</option><option value="voice" ${voiceData ? '' : 'disabled'}>My voice message${voiceData ? '' : ' (record or upload one first)'}</option></select></label>
+    <label for="s_vol">Loudness: <b id="volTxt">×${vol()}</b><input type="range" id="s_vol" min="1" max="4" step="0.5" value="${vol()}"></label>
+    <label class="span" for="s_speak" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="s_speak" style="width:auto" ${S.settings.speak !== false ? 'checked' : ''}> Speak the ticket number, area and what to do before the sound, and repeat every 20 seconds</label>
+    <div class="span row">
+      <button class="btn primary" type="button" id="recBtn">Record my voice</button>
+      <label class="btn" for="vFile" style="flex-direction:row;display:inline-block;cursor:pointer">Upload an audio file</label>
+      <input type="file" id="vFile" accept="audio/*" style="display:none">
+      <button class="btn" type="button" id="vPlay" ${voiceData ? '' : 'disabled'}>Play my voice</button>
+      <button class="btn" type="button" id="vClear" ${voiceData ? '' : 'disabled'}>Remove my voice</button>
+      <button class="btn danger" type="button" id="vTest">Test the alarm</button>
+    </div>
+    <div class="sub span" id="vMsg" role="status">${voiceData ? 'A voice message is saved in this browser.' : 'Say something like: "Ticket alarm. Call the field team now." Up to 15 seconds.'} Loudness above ×1 boosts the sound; keep the phone or computer volume up too.</div>
+  </div>
+  <h3>Data</h3>
+  <p class="sub" style="max-width:70ch">This prototype keeps its data in this browser only. It does not reach other devices or other people, and the alarm only rings while this page is open. The real system moves the timers to a server.</p>
+  <button class="btn danger" id="wipe">Delete all tickets in this browser</button> <span id="wipeNote" class="sub"></span>`;
+  document.getElementById('sf').addEventListener('submit', e => {
+    e.preventDefault();
+    S.settings = { ...S.settings, limit: +document.getElementById('s_limit').value || 120, eta: +document.getElementById('s_eta').value || 50, ws: document.getElementById('s_ws').value || '07:00', we: document.getElementById('s_we').value || '18:00' };
+    save(); document.getElementById('sOk').textContent = 'Saved. Closed tickets keep the values they were closed with.';
+  });
+  const $ = id => document.getElementById(id), msg = m => { $('vMsg').textContent = m; };
+  $('s_sound').value = useVoice() ? 'voice' : 'beep';
+  $('s_sound').onchange = e => { S.settings.sound = e.target.value; save(); };
+  $('s_speak').onchange = e => { S.settings.speak = e.target.checked; save(); };
+  $('s_vol').oninput = e => { S.settings.vol = +e.target.value; $('volTxt').textContent = '×' + e.target.value; save(); };
+  const keep = blob => {
+    if (blob.size > 1.5e6) { msg('That file is too large for this browser. Use a clip under about 15 seconds.'); return; }
+    const fr = new FileReader();
+    fr.onload = () => { try { localStorage.setItem(VKEY, fr.result); voiceData = fr.result; voiceBuf = null; S.settings.sound = 'voice'; save(); vSettings(); $('vMsg').textContent = 'Voice saved. Press Test the alarm to hear it.'; }
+      catch (e) { msg('Could not save the voice in this browser (storage full or blocked).'); } };
+    fr.readAsDataURL(blob);
+  };
+  let rec = null, chunks = [], recTimer = null;
+  $('recBtn').onclick = async () => {
+    if (rec && rec.state === 'recording') { rec.stop(); return; }
+    if (!navigator.mediaDevices || !window.MediaRecorder) { msg('Recording is not available here. Use Upload an audio file instead (a voice note recorded on your phone works).'); return; }
+    try {
+      const st = await navigator.mediaDevices.getUserMedia({ audio: true });
+      rec = new MediaRecorder(st); chunks = [];
+      rec.ondataavailable = e => chunks.push(e.data);
+      rec.onstop = () => { clearTimeout(recTimer); st.getTracks().forEach(t => t.stop()); $('recBtn').textContent = 'Record my voice'; keep(new Blob(chunks, { type: rec.mimeType })); };
+      rec.start(); $('recBtn').textContent = 'Stop recording'; msg('Recording… speak now (stops by itself after 15 seconds).'); recTimer = setTimeout(() => rec.state === 'recording' && rec.stop(), 15000);
+    } catch (e) { msg('The microphone is blocked on this page. Use Upload an audio file instead (a voice note recorded on your phone works).'); }
+  };
+  $('vFile').onchange = e => { const f = e.target.files[0]; if (f) keep(f); };
+  $('vPlay').onclick = async () => { ensureAudio(); const b = await loadVoice(); if (b) playBuf(b); else msg('This audio format cannot be played here. Try an MP3 or WAV file.'); };
+  $('vClear').onclick = () => { try { localStorage.removeItem(VKEY); } catch (e) {} voiceData = null; voiceBuf = null; S.settings.sound = 'beep'; save(); vSettings(); };
+  $('vTest').onclick = () => { ensureAudio(); showAlarm(null, 'This is a test alarm.'); };
+  let armed = false;
+  document.getElementById('wipe').onclick = e => {
+    if (!armed) { armed = true; e.target.textContent = 'Click again to confirm'; return; }
+    S.tickets = []; S.range = null; save(); document.getElementById('wipeNote').textContent = 'All tickets deleted.'; e.target.textContent = 'Delete all tickets in this browser'; armed = false;
+  };
+}
+
+/* ===== Live tick: updates numbers in place, never rebuilds forms ===== */
+function refreshList() { if (current === 'board') { vBoard(); return true; } if (current === 'search') { paintResults(); return true; } return false; }
+function tick() {
+  const now = Date.now();
+  document.getElementById('clock').textContent = `Kigali ${fmtDT(now)}:${p2(kig(now).getUTCSeconds())}`;
+  S.tickets.forEach(t => {
+    if (t.status === 'restored') return;
+    if (t.eta && t.eta.state === 'running' && now >= t.eta.endsAt) {
+      t.eta.state = 'fired'; logEv(t, 'alarm fired'); save();
+      if (!document.getElementById('alarm').classList.contains('on')) showAlarm(t);
+      if (refreshList()) return;
+    }
+    if (t.etr && t.etr.state === 'running' && now >= t.etr.endsAt) {
+      t.etr.state = 'fired'; logEv(t, 'ETR passed'); save();
+      if (!document.getElementById('alarm').classList.contains('on')) showAlarm(t, null, 'etr');
+      if (refreshList()) return;
+    }
+    if (current !== 'board' && current !== 'search') return;
+    const sla = document.querySelector(`[data-sla="${t.id}"]`); if (!sla) return;
+    const left = slaLeftMin(t, now), pct = (S.settings.limit - left) / S.settings.limit;
+    sla.textContent = left >= 0 ? durHM(left) : `over ${durHM(-left)}`;
+    sla.style.color = left < 0 ? 'var(--bad)' : pct >= .8 ? 'var(--bad)' : pct >= .5 ? 'var(--warn)' : '';
+    const c = document.getElementById('c' + t.id), onHold = t.status === 'on_hold';
+    c.className = 'card ' + (onHold ? 'hold' : (left < 0 || pct >= .8) ? 'red' : pct >= .5 ? 'amber' : '');
+    const pill = document.querySelector(`[data-pill="${t.id}"]`);
+    pill.textContent = onHold ? 'On hold' : left < 0 ? 'Breaching' : now < nightRule(t.received) ? 'Waits for 07:00' : 'Open';
+    pill.className = 'pill ' + (onHold ? '' : left < 0 ? 'bad' : pct >= .5 ? 'warn' : 'good');
+    const etr = document.querySelector(`[data-etr="${t.id}"]`);
+    if (!t.etr) etr.textContent = 'not set';
+    else if (t.etr.state === 'running') { const s = Math.max(0, Math.ceil((t.etr.endsAt - now) / 1000)); etr.textContent = s >= 3600 ? `${Math.floor(s / 3600)}:${p2(Math.floor(s % 3600 / 60))}:${p2(s % 60)}` : `${p2(Math.floor(s / 60))}:${p2(s % 60)}`; etr.style.color = ''; }
+    else { etr.textContent = `late ${durHM(Math.floor((now - t.etr.endsAt) / MIN))}`; etr.style.color = 'var(--bad)'; }
+    const eta = document.querySelector(`[data-eta="${t.id}"]`);
+    if (!t.eta) eta.textContent = 'not set';
+    else if (t.eta.state === 'running') { const s = Math.max(0, Math.ceil((t.eta.endsAt - now) / 1000)); eta.textContent = `${p2(Math.floor(s / 60))}:${p2(s % 60)}`; }
+    else eta.textContent = t.eta.state === 'fired' ? 'ALARM' : t.eta.state === 'acknowledged' ? 'done' : '—';
+  });
+}
+setInterval(tick, 1000);
+route();
+</script>
+</body>
+</html>
