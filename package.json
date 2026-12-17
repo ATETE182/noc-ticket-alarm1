@@ -1,0 +1,13 @@
+{
+  "name": "noc-ticket-alarm1",
+  "private": true,
+  "version": "0.2.0",
+  "description": "NOC ticket tracker on Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev --config wrangler.dev.jsonc",
+    "test": "node test/sla.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.175.0"
+  }
+}

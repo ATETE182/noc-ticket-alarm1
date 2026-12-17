@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NOC ticket alarm</title>
-<meta name="description" content="A working prototype of a network operations ticket tracker. You add fault tickets, start a team-on-the-way countdown that rings an alarm, hold and resume the clock, close tickets to get the repair time and breach status, and read an end-of-day report in the tracker sheet layout.">
+<meta name="description" content="A shared network operations ticket tracker. You add fault tickets, start a team-on-the-way countdown that rings an alarm, hold and resume the clock, close tickets to get the repair time and breach status, and read an end-of-day report in the tracker sheet layout.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -36,6 +36,9 @@ nav{display:flex;flex-wrap:wrap;gap:4px}
 nav a{color:var(--accent-ink);text-decoration:none;padding:6px 12px;border-radius:6px;opacity:.85;font-weight:500}
 nav a[aria-current="page"]{background:rgba(255,255,255,.2);opacity:1}
 .clock{margin-left:auto;font-family:var(--mono);font-size:13px}
+.conn{font-size:12px;font-weight:600;background:rgba(0,0,0,.28);padding:2px 9px;border-radius:99px}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);max-width:min(560px,calc(100% - 32px));background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px;z-index:60;display:none;font-weight:500}
+#toast.on{display:block}
 main{max-width:1180px;margin:0 auto;padding:16px}
 .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}
 .bar h2{font-size:19px;margin-right:auto}
@@ -112,7 +115,7 @@ dialog form{display:grid;gap:12px}
 </head>
 <body>
 <header>
-  <h1>NOC TICKET ALARM · prototype</h1>
+  <h1>NOC TICKET ALARM</h1>
   <nav id="nav" aria-label="Sections">
     <a href="#board" data-v="board">Board</a>
     <a href="#search" data-v="search">Search</a>
@@ -121,9 +124,11 @@ dialog form{display:grid;gap:12px}
     <a href="#samples" data-v="samples">Sample check</a>
     <a href="#settings" data-v="settings">Settings</a>
   </nav>
+  <span class="conn" id="conn" hidden></span>
   <div class="clock" id="clock" aria-label="Current time in Kigali"></div>
 </header>
 <main id="view"></main>
+<div id="toast" role="alert" aria-live="assertive"></div>
 
 <div id="alarm" role="alertdialog" aria-labelledby="alarmTitle">
   <div class="box">
@@ -216,79 +221,95 @@ dialog form{display:grid;gap:12px}
   </form>
 </dialog>
 
+<script src="/sla.js"></script>
 <script>
-/* ===== Time: all rules run in Kigali time (UTC+2, no daylight saving). Timestamps are stored as UTC milliseconds. ===== */
-const OFF = 2 * 3600e3, MIN = 60e3;
+/* ===== Time: all rules run in Kigali time (UTC+2, no daylight saving). Timestamps are UTC milliseconds.
+   The SLA rules live in /sla.js, the same file the server uses, so this page and the server always agree. ===== */
+const { OFF, MIN, kig, toInput, fromInput, dayKey, dayStart } = NOCSLA;
 const p2 = n => String(n).padStart(2, '0');
-const kig = ms => new Date(ms + OFF);
 const fmtDT = ms => { if (ms == null) return ''; const k = kig(ms); return `${p2(k.getUTCDate())}/${p2(k.getUTCMonth()+1)}/${k.getUTCFullYear()} ${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
 const fmtHM = ms => { const k = kig(ms); return `${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
-const toInput = ms => { const k = kig(ms); return `${k.getUTCFullYear()}-${p2(k.getUTCMonth()+1)}-${p2(k.getUTCDate())}T${p2(k.getUTCHours())}:${p2(k.getUTCMinutes())}`; };
-const fromInput = s => { const m = /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)/.exec(s || ''); return m ? Date.UTC(+m[1], m[2]-1, +m[3], +m[4], +m[5]) - OFF : null; };
-const dayKey = ms => toInput(ms).slice(0, 10);
-const dayStart = key => { const [y, m, d] = key.split('-').map(Number); return Date.UTC(y, m-1, d) - OFF; };
-const hm = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
 const durHM = min => { const s = min < 0 ? '-' : ''; min = Math.abs(Math.round(min)); return `${s}${Math.floor(min/60)}:${p2(min%60)}`; };
 const durLong = min => `${Math.floor(min/60)} hr ${p2(min%60)} min`;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-/* ===== State ===== */
-const KEY = 'noc_proto_v1';
-let S = { settings: { limit: 120, ws: '07:00', we: '18:00', eta: 50 }, tickets: [], next: 1, range: null };
-try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(S, JSON.parse(raw)); } catch (e) {}
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+/* ===== State: tickets and settings live on the server (D1 database) and are shared by every screen.
+   Only personal choices (alarm sound, loudness, report dates) stay in this browser. ===== */
+const PKEY = 'noc_prefs_v1', OLDKEY = 'noc_proto_v1', DONEKEY = 'noc_imported_v1', SKIPKEY = 'noc_import_skip_v1';
+let P = { vol: 3, sound: 'beep', speak: true, range: null };
+try {
+  const raw = localStorage.getItem(PKEY);
+  if (raw) Object.assign(P, JSON.parse(raw));
+  else { const o = JSON.parse(localStorage.getItem(OLDKEY) || 'null');          // first run after the upgrade: keep the old sound choices
+    if (o) { ['vol', 'sound', 'speak'].forEach(k => { if (o.settings && o.settings[k] !== undefined) P[k] = o.settings[k]; }); P.range = o.range || null; } }
+} catch (e) {}
+const saveP = () => { try { localStorage.setItem(PKEY, JSON.stringify(P)); } catch (e) {} };
+let S = { settings: { ...NOCSLA.DEFAULT_SETTINGS }, tickets: [], ready: false, error: null, offset: 0 };
+const nowS = () => Date.now() + S.offset;                 // server time, so every screen counts down the same clock
 const byId = id => S.tickets.find(t => t.id === id);
-const logEv = (t, a, n, when) => t.events.push({ t: when ?? Date.now(), a, n: n || '' });
+const nightRule = ms => NOCSLA.nightRule(ms, S.settings);
+const holdMinutes = NOCSLA.holdMinutes;
+const slaLeftMin = (t, now) => NOCSLA.slaLeftMin(t, now, S.settings);
 
-/* ===== SLA rules (same as noc_core.py, which matched all six sheet rows) ===== */
-function nightRule(ms) {
-  const ws = hm(S.settings.ws), we = hm(S.settings.we);
-  const k = kig(ms), mins = k.getUTCHours() * 60 + k.getUTCMinutes();
-  const base = dayStart(dayKey(ms));
-  if (mins >= we) return base + 86400e3 + ws * MIN;   // after closing: next morning
-  if (mins < ws) return base + ws * MIN;              // before opening: same morning
-  return ms;
+/* Tickets saved by the old version are still in this browser's localStorage. They can be copied to the server once. */
+function legacyTickets() { try { const o = JSON.parse(localStorage.getItem(OLDKEY) || 'null'); return o && Array.isArray(o.tickets) ? o.tickets.filter(t => t && t.no && !String(t.no).startsWith('SAMPLE-')) : []; } catch (e) { return []; } }
+const flag = k => { try { return localStorage.getItem(k) === '1'; } catch (e) { return false; } };
+const setFlag = k => { try { localStorage.setItem(k, '1'); } catch (e) {} };
+
+/* ===== Talking to the server ===== */
+async function api(method, path, body) {
+  const r = await fetch('/api' + path, { method, cache: 'no-store', headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
+  let j = null; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) { const e = new Error((j && j.error) || `Server problem (${r.status}).`); e.status = r.status; e.code = j && j.code; throw e; }
+  return j;
 }
-function holdMinutes(t, until) {
-  let sum = 0;
-  for (const h of t.holds) {
-    if (h.override != null) { sum += h.override; continue; }
-    const end = h.e ?? until;
-    if (end != null) sum += Math.floor((end - h.s) / MIN);
+let toastTimer = null;
+function toast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('on'), 6000); }
+/* Runs a server call. On failure the message goes to errEl (inside a dialog or form) or to a toast, and the screen is refreshed if the ticket changed under us. */
+async function act(fn, errEl) {
+  try { return await fn(); }
+  catch (e) {
+    const msg = e.status ? e.message : 'Cannot reach the server. Check the connection and try again.';
+    if (errEl) errEl.textContent = msg; else toast(msg);
+    if (e.status === 409 || e.status === 404) refresh(true);
+    return null;
   }
-  return sum;
 }
-function calcSLA(t, restored, held) {
-  const clock = nightRule(t.received);
-  const wastage = Math.max(0, Math.floor((clock - nightRule(t.start)) / MIN));
-  const mttr = Math.floor((restored - clock) / MIN) - held;
-  return { clock, wastage, mttr, breach: mttr > S.settings.limit };
-}
-function slaLeftMin(t, now) {                       // minutes of SLA left right now (can go negative)
-  const clock = nightRule(t.received);
-  const elapsed = Math.floor((now - clock) / MIN) - holdMinutes(t, now);
-  return S.settings.limit - Math.max(0, elapsed);
-}
+function applyTicket(t) { const i = S.tickets.findIndex(x => x.id === t.id); if (i >= 0) S.tickets[i] = t; else S.tickets.push(t); }
+function applyTickets(list) { list.forEach(applyTicket); }
+async function post(path, body, errEl) { const r = await act(() => api('POST', path, body), errEl); if (!r) return null; if (r.ticket) applyTicket(r.ticket); if (r.tickets) applyTickets(r.tickets); return r; }
 
-/* ===== Tickets ===== */
-function addTicket(f, when) {
-  const t = Object.assign({ id: S.next++, status: 'open', eta: null, holds: [], events: [], restored: null }, f);
-  logEv(t, 'created', '', when ?? t.received); S.tickets.push(t); save(); return t;
+/* Poll the server every few seconds (phase 2 replaces this with a live connection). The page is only redrawn when something changed
+   and nothing is being typed, so a refresh never wipes a half-written form. */
+let lastSig = '', dirty = false, refreshing = false, nudged = 0;
+async function refresh(force) {
+  if (refreshing) return; refreshing = true;
+  try {
+    const j = await api('GET', '/state');
+    S.settings = j.settings; S.tickets = j.tickets; S.offset = j.now - Date.now(); S.error = null;
+    const sig = JSON.stringify([j.settings, j.tickets]), first = !S.ready;
+    S.ready = true; setConn(true);
+    if (first) { lastSig = sig; render(); } else if (sig !== lastSig || force) { lastSig = sig; dirty = true; }
+  } catch (e) {
+    setConn(false);
+    if (!S.ready) { S.error = e; render(); }
+  } finally { refreshing = false; }
+  syncAlarm(); paintIfIdle();
 }
-function startEta(t, minutes, edited) { t.eta = { endsAt: Date.now() + minutes * MIN, minutes, state: 'running' }; logEv(t, edited ? 'ETA edited' : 'team on the way', `${minutes} min countdown`); save(); }
-function startHold(t, when, reason, override) { t.holds.push({ s: when, e: null, reason, override: override ?? null }); t.status = 'on_hold'; logEv(t, 'hold', reason, when); save(); }
-function resumeHold(t, when) { const h = t.holds.find(x => x.e == null); if (h) h.e = when; t.status = 'open'; logEv(t, 'resume', '', when); save(); }
-function startEtr(t, minutes, reason) {
-  t.etr = { endsAt: Date.now() + minutes * MIN, minutes, reason, state: 'running' };
-  logEv(t, 'ETR set', `${minutes} min · ${reason}`); save();
+function setConn(ok) { const c = document.getElementById('conn'); c.hidden = ok; c.textContent = ok ? '' : 'Offline · retrying'; }
+function busy() {
+  if (document.querySelector('dialog[open]')) return true;
+  const a = document.activeElement;
+  return !!(a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && (a.closest('#grid') || a.closest('#res') || current === 'reports'));
 }
-function closeTicket(t, restored, reason, restReason) {
-  t.holds.forEach(h => { if (h.e == null) h.e = restored; });
-  if (t.eta && t.eta.state === 'running') t.eta.state = 'cancelled';
-  if (t.etr && t.etr.state === 'running') t.etr.state = 'cancelled';
-  const held = holdMinutes(t, restored), r = calcSLA(t, restored, held);
-  Object.assign(t, { status: 'restored', restored, clock: r.clock, wastage: r.wastage, held, mttr: r.mttr, breach: r.breach, reason: reason || '', restReason: restReason || '', reportDate: dayKey(restored) });
-  logEv(t, 'restored', `MTTR ${durLong(Math.max(r.mttr,0))}, ${r.breach ? 'BREACH' : 'NON BREACH'}${restReason ? ' · restored by: ' + restReason : ''}`, restored); save(); return r;
+function paintIfIdle() { if (dirty && S.ready && !busy()) { dirty = false; repaint(); } }
+function repaint() {
+  if (current === 'board') {
+    const open = openSorted(), grid = document.getElementById('grid');
+    if (!!grid !== open.length > 0 || !grid) { vBoard(); return; }
+    grid.innerHTML = gridHTML(); document.getElementById('bcount').textContent = boardCounts(); updBulk(); tick();
+  } else if (current === 'search') paintResults();
+  else if (current === 'reports') vReports();
 }
 
 /* ===== Alarm ===== */
@@ -303,8 +324,8 @@ function beep() {
 /* ----- alarm sound: loud beep, or the user's own voice (recorded or uploaded), boosted and compressed ----- */
 const VKEY = 'noc_voice_v1'; let voiceData = null, voiceBuf = null, voiceSrc = null, voiceTimer = null;
 try { voiceData = localStorage.getItem(VKEY); } catch (e) {}
-const vol = () => S.settings.vol || 3;
-const useVoice = () => S.settings.sound === 'voice' && !!voiceData;
+const vol = () => P.vol || 3;
+const useVoice = () => P.sound === 'voice' && !!voiceData;
 const alarmOn = () => document.getElementById('alarm').classList.contains('on');
 async function loadVoice() {
   if (voiceBuf) return voiceBuf; if (!audio || !voiceData) return null;
@@ -320,7 +341,7 @@ function playBuf(b) {
 function beepLoop() { beep(); beepTimer = setInterval(beep, 700); }
 /* ----- spoken announcement (browser speech): ticket, area and what to do ----- */
 let announceTimer = null;
-const speakOn = () => S.settings.speak !== false && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+const speakOn = () => P.speak !== false && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
 function speakNow(done) {
   let fired = false; const fin = () => { if (!fired) { fired = true; done && done(); } };
   if (!speakOn()) { fin(); return; }
@@ -358,14 +379,44 @@ function showAlarm(t, text, kind) {
   if (navigator.vibrate) try { navigator.vibrate([400, 200, 400]); } catch (e) {}
 }
 function hideAlarm() { document.getElementById('alarm').classList.remove('on'); stopSound(); }
-document.getElementById('alarmAck').onclick = () => {
-  const t = byId(alarmTicket), o = t && (alarmKind === 'etr' ? t.etr : t.eta); if (o) { o.state = 'acknowledged'; logEv(t, alarmKind.toUpperCase() + ' alarm acknowledged'); save(); }
-  hideAlarm(); render();
-};
-document.getElementById('alarmSnooze').onclick = () => {
-  const t = byId(alarmTicket), o = t && (alarmKind === 'etr' ? t.etr : t.eta); if (o) { o.state = 'running'; o.endsAt = Date.now() + 2 * MIN; logEv(t, alarmKind.toUpperCase() + ' alarm snoozed', '2 min'); save(); }
-  hideAlarm(); render();
-};
+/* The alarm rings on every open screen while any ETA or ETR is "fired" on the server, and stops everywhere when one screen acknowledges it. */
+const muted = new Set();                                   // alarms this screen just answered, until the server confirms
+const alarmKey = (t, kind) => `${t.id}:${kind}:${(kind === 'etr' ? t.etr : t.eta).endsAt}`;
+function firedAlarms() {
+  const out = [];
+  S.tickets.forEach(t => { if (t.status === 'restored') return;
+    if (t.eta && t.eta.state === 'fired' && !muted.has(alarmKey(t, 'eta'))) out.push([t, 'eta']);
+    if (t.etr && t.etr.state === 'fired' && !muted.has(alarmKey(t, 'etr'))) out.push([t, 'etr']); });
+  return out;
+}
+function syncAlarm() {
+  const fired = firedAlarms();
+  if (alarmOn() && alarmTicket != null && !fired.some(([t, k]) => t.id === alarmTicket && k === alarmKind)) hideAlarm();   // answered on another screen
+  if (!alarmOn() && fired.length) showAlarm(fired[0][0], null, fired[0][1]);
+}
+async function alarmAct(action) {
+  const t = byId(alarmTicket), kind = alarmKind;
+  hideAlarm();
+  if (!t) return;                                          // the test alarm has nothing on the server
+  const key = alarmKey(t, kind); muted.add(key);
+  const r = await post(`/tickets/${t.id}/alarm`, { kind, action });
+  if (!r) muted.delete(key);                               // not saved: ring again
+  render(); syncAlarm();
+}
+document.getElementById('alarmAck').onclick = () => alarmAct('ack');
+document.getElementById('alarmSnooze').onclick = () => alarmAct('snooze');
+
+/* One-time copy of the old browser-only tickets into the shared database. Safe to repeat: tickets that already exist are skipped. */
+async function importLegacy(noteEl) {
+  const lg = legacyTickets(); let n = 0, k = 0;
+  if (noteEl) noteEl.textContent = 'Importing…';
+  try {
+    for (let i = 0; i < lg.length; i += 100) { const r = await api('POST', '/import', { tickets: lg.slice(i, i + 100) }); n += r.imported; k += r.skipped; }
+    setFlag(DONEKEY); await refresh(true);
+    const m = `Imported ${n} ticket(s)${k ? `, ${k} already existed` : ''}. They are still in this browser as a backup.`;
+    if (noteEl) noteEl.textContent = m; toast(m); if (current === 'board') vBoard();
+  } catch (e) { const m = 'Import stopped: ' + (e.status ? e.message : 'cannot reach the server') + ' Nothing was lost. You can run it again.'; if (noteEl) noteEl.textContent = m; else toast(m); }
+}
 
 /* ===== Views ===== */
 const view = document.getElementById('view');
@@ -375,27 +426,38 @@ function route() {
   render();
 }
 window.addEventListener('hashchange', route);
-function render() { ({ board: vBoard, search: vSearch, new: vNew, reports: vReports, samples: vSamples, settings: vSettings })[current](); document.querySelectorAll('nav a').forEach(a => a.setAttribute('aria-current', a.dataset.v === current ? 'page' : 'false')); tick(); }
+function render() { if (!S.ready) { view.innerHTML = notReadyHTML(); navMark(); return; } ({ board: vBoard, search: vSearch, new: vNew, reports: vReports, samples: vSamples, settings: vSettings })[current](); navMark(); tick(); }
+function navMark() { document.querySelectorAll('nav a').forEach(a => a.setAttribute('aria-current', a.dataset.v === current ? 'page' : 'false')); }
+function notReadyHTML() {
+  const e = S.error;
+  if (!e) return '<div class="empty">Loading tickets…</div>';
+  if (e.code === 'db_not_configured') return `<div class="notice"><span><b>The shared database is not connected yet.</b> The site is running, but it has no D1 database to store tickets in. Follow "Phase 1 setup" in the README (create the database, then add its binding to wrangler.jsonc). Nothing saved in your browsers has been touched.</span></div>`;
+  return `<div class="notice"><span><b>Cannot load the tickets.</b> ${esc(e.message || 'No answer from the server.')} Trying again every few seconds.</span><button class="btn sm" onclick="refresh(true)">Try now</button></div>`;
+}
 
 const sel = new Set();
 function toggleSel(id, on) { on ? sel.add(id) : sel.delete(id); const b = document.getElementById('bulkBtn'); if (b) b.textContent = `Set ETA for selected (${[...sel].filter(i => { const t = byId(i); return t && t.status !== 'restored'; }).length})`; }
 function selectAll(on) { S.tickets.filter(t => t.status !== 'restored').forEach(t => on ? sel.add(t.id) : sel.delete(t.id)); vBoard(); tick(); }
-function bulkEta() {
+function updBulk() { const b = document.getElementById('bulkBtn'); if (b) b.textContent = `Set ETA for selected (${[...sel].filter(i => { const t = byId(i); return t && t.status !== 'restored'; }).length})`; }
+const boardCounts = () => `${openSorted().length} open · ${S.tickets.filter(t => t.status === 'restored' && t.reportDate === dayKey(nowS())).length} closed today`;
+async function bulkEta() {
   const m = parseInt(document.getElementById('bulkEta').value, 10), msg = document.getElementById('bulkMsg');
   const ts = [...sel].map(byId).filter(t => t && t.status !== 'restored');
   if (!(m > 0)) { msg.textContent = 'Enter the ETA minutes.'; return; }
   if (!ts.length) { msg.textContent = 'Tick at least one ticket first.'; return; }
-  const todo = ts.filter(t => !t.eta); todo.forEach(t => startEta(t, m)); sel.clear();
-  vBoard(); tick(); document.getElementById('bulkMsg').textContent = `ETA ${m} min started on ${todo.length} ticket(s)${ts.length > todo.length ? `; ${ts.length - todo.length} already had an ETA` : ''}.`;
+  const r = await post('/tickets/eta-bulk', { ids: ts.map(t => t.id), minutes: m }, msg); if (!r) return;
+  sel.clear(); vBoard(); tick(); document.getElementById('bulkMsg').textContent = `ETA ${m} min started on ${r.updated} ticket(s)${r.skipped ? `; ${r.skipped} already had an ETA` : ''}.`;
 }
 function vBoard() {
-  const open = S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now()));
-  const now = Date.now(), closedToday = S.tickets.filter(t => t.status === 'restored' && t.reportDate === dayKey(now));
-  let h = `<div class="bar"><h2>Board</h2><span class="sub">${open.length} open · ${closedToday.length} closed today</span>
+  const open = S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, nowS()) - slaLeftMin(b, nowS()));
+  const now = nowS(), closedToday = S.tickets.filter(t => t.status === 'restored' && t.reportDate === dayKey(now));
+  let h = `<div class="bar"><h2>Board</h2><span class="sub" id="bcount">${boardCounts()}</span>
     ${open.length ? `<input type="search" id="bq" placeholder="Filter open tickets" aria-label="Filter open tickets" value="${esc(boardQ)}" style="width:min(240px,100%)">` : ''}
     <button class="btn primary" onclick="location.hash='new'">New ticket</button></div>`;
   if (!audio) h += `<div class="notice"><span>The alarm sound needs one tap to switch on in this browser.</span><button class="btn sm" onclick="enableAudio()">Enable alarm</button></div>`;
   else h += `<div class="notice ok"><span>Alarm sound is on.</span><button class="btn sm" onclick="showAlarm(null,'This is a test alarm.')">Test it</button></div>`;
+  const lg = legacyTickets();
+  if (lg.length && !flag(DONEKEY) && !flag(SKIPKEY)) h += `<div class="notice"><span><b>${lg.length} ticket(s)</b> saved by the old version are still in this browser. Copy them into the shared database once, from one computer only.</span><button class="btn sm primary" onclick="importLegacy()">Import them</button><button class="btn sm" onclick="setFlag(SKIPKEY);vBoard()">Not now</button></div>`;
   if (!open.length) h += `<div class="empty">No open tickets. <a href="#new">Add a ticket</a>, or load the six sheet rows on the <a href="#samples">Sample check</a> page.</div>`;
   else {
     h += `<div class="notice" style="border-left-color:var(--accent)"><span class="row"><b>Several tickets:</b>
@@ -413,7 +475,7 @@ function matches(t, q) {
   const hay = [t.no, t.area, t.impact, t.contact, t.domain, t.group, t.status.replace('_', ' '), t.reason, t.restReason, t.etr && t.etr.reason, fmtDT(t.received), t.breach == null ? '' : (t.breach ? 'breach' : 'non breach')].join(' ').toLowerCase();
   return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
 }
-function openSorted() { return S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now())); }
+function openSorted() { return S.tickets.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, nowS()) - slaLeftMin(b, nowS())); }
 function gridHTML() {
   const list = openSorted().filter(t => matches(t, boardQ));
   return list.length ? list.map(card).join('') : `<div class="empty" style="grid-column:1/-1">No open ticket matches "${esc(boardQ)}". <a href="#search">Search all tickets, including closed ones</a>.</div>`;
@@ -446,7 +508,7 @@ function paintResults() {
   const el = document.getElementById('res'); if (!el) return;
   let list = S.tickets.filter(t => matches(t, sq));
   if (sStatus === 'open') list = list.filter(t => t.status === 'open'); else if (sStatus !== 'all') list = list.filter(t => t.status === sStatus);
-  const op = list.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, Date.now()) - slaLeftMin(b, Date.now()));
+  const op = list.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, nowS()) - slaLeftMin(b, nowS()));
   const cl = list.filter(t => t.status === 'restored').sort((a, b) => b.restored - a.restored);
   const all = op.concat(cl).slice(0, 60);
   el.innerHTML = `<p class="sub" role="status">${list.length} ticket(s) found${list.length > 60 ? ', showing the first 60' : ''}${sq ? ` for "${esc(sq)}"` : ''}.</p>` +
@@ -461,13 +523,13 @@ function actEtaDlg(id) {
   document.getElementById('etaTitle').textContent = `${t.eta ? 'Edit' : 'Set'} ETA: ${t.no}`;
   document.getElementById('aMin').value = (t.eta && t.eta.minutes) || S.settings.eta; document.getElementById('aErr').textContent = ''; updEtaAt(); etaDlg.showModal();
 }
-function updEtaAt() { const m = parseInt(document.getElementById('aMin').value, 10); document.getElementById('aAt').textContent = m > 0 ? `Team due ${fmtDT(Date.now() + m * MIN)} (Kigali time). The countdown restarts from now.` : ''; }
+function updEtaAt() { const m = parseInt(document.getElementById('aMin').value, 10); document.getElementById('aAt').textContent = m > 0 ? `Team due ${fmtDT(nowS() + m * MIN)} (Kigali time). The countdown restarts from now.` : ''; }
 document.getElementById('aMin').addEventListener('input', updEtaAt);
 document.getElementById('aCancel').onclick = () => etaDlg.close();
-document.getElementById('etaForm').addEventListener('submit', e => {
+document.getElementById('etaForm').addEventListener('submit', async e => {
   e.preventDefault(); const m = parseInt(document.getElementById('aMin').value, 10);
   if (!(m > 0)) { document.getElementById('aErr').textContent = 'Enter the minutes.'; return; }
-  const t = byId(etaId); startEta(t, m, !!t.eta); etaDlg.close(); render();
+  if (await post(`/tickets/${etaId}/eta`, { minutes: m }, document.getElementById('aErr'))) { etaDlg.close(); render(); }
 });
 const editDlg = document.getElementById('editDlg'); let editId = null;
 function actEdit(id) {
@@ -477,13 +539,13 @@ function actEdit(id) {
   $('e_start').value = toInput(t.start); $('e_rec').value = toInput(t.received); $('eeErr').textContent = ''; editDlg.showModal();
 }
 document.getElementById('eeCancel').onclick = () => editDlg.close();
-document.getElementById('editForm').addEventListener('submit', e => {
-  e.preventDefault(); const t = byId(editId), $ = x => document.getElementById(x);
+document.getElementById('editForm').addEventListener('submit', async e => {
+  e.preventDefault(); const $ = x => document.getElementById(x);
   const st = fromInput($('e_start').value), rc = fromInput($('e_rec').value);
   if (st == null || rc == null) { $('eeErr').textContent = 'Enter both times.'; return; }
   const next = { area: $('e_area').value.trim(), impact: $('e_impact').value.trim(), contact: $('e_contact').value.trim(), domain: $('e_domain').value.trim(), group: $('e_group').value.trim(), start: st, received: rc };
-  const changed = Object.keys(next).filter(k => (t[k] || '') !== next[k]);
-  Object.assign(t, next); if (changed.length) logEv(t, 'edited', changed.join(', ')); save(); editDlg.close(); render();
+  const res = await act(() => api('PATCH', `/tickets/${editId}`, next), $('eeErr'));
+  if (res) { applyTicket(res.ticket); editDlg.close(); render(); }
 });
 function card(t) {
   const hist = t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}</li>`).join('');
@@ -508,9 +570,9 @@ function card(t) {
     <details><summary>History (${t.events.length})</summary><ul>${hist}</ul></details>
   </article>`;
 }
-function actEta(id) { const t = byId(id), m = parseInt(document.getElementById('eta' + id).value, 10); if (!(m > 0)) return; startEta(t, m); render(); }
-function actHold(id) { const r = document.getElementById('hr' + id).value.trim() || 'Customer unreachable'; startHold(byId(id), Date.now(), r); render(); }
-function actResume(id) { resumeHold(byId(id), Date.now()); render(); }
+async function actEta(id) { const m = parseInt(document.getElementById('eta' + id).value, 10); if (!(m > 0)) return; if (await post(`/tickets/${id}/eta`, { minutes: m })) render(); }
+async function actHold(id) { if (await post(`/tickets/${id}/hold`, { reason: document.getElementById('hr' + id).value.trim() })) render(); }
+async function actResume(id) { if (await post(`/tickets/${id}/resume`, {})) render(); }
 
 /* ETR dialog */
 const etrDlg = document.getElementById('etrDlg'); let etrId = null;
@@ -520,16 +582,16 @@ function actEtr(id) {
   document.getElementById('eMin').value = 60; document.getElementById('eReason').value = ''; document.getElementById('eOther').value = ''; document.getElementById('eErr').textContent = '';
   updEtrAt(); etrDlg.showModal();
 }
-function updEtrAt() { const m = parseInt(document.getElementById('eMin').value, 10); document.getElementById('eAt').textContent = m > 0 ? `ETR will be ${fmtDT(Date.now() + m * MIN)} (Kigali time)` : ''; }
+function updEtrAt() { const m = parseInt(document.getElementById('eMin').value, 10); document.getElementById('eAt').textContent = m > 0 ? `ETR will be ${fmtDT(nowS() + m * MIN)} (Kigali time)` : ''; }
 document.getElementById('eMin').addEventListener('input', updEtrAt);
 document.getElementById('eCancel').onclick = () => etrDlg.close();
-document.getElementById('etrForm').addEventListener('submit', e => {
+document.getElementById('etrForm').addEventListener('submit', async e => {
   e.preventDefault();
   const m = parseInt(document.getElementById('eMin').value, 10), sel = document.getElementById('eReason').value, err = document.getElementById('eErr');
   const reason = sel === '__other' ? document.getElementById('eOther').value.trim() : sel;
   if (!(m > 0)) { err.textContent = 'Enter the minutes until restoration.'; return; }
   if (!reason) { err.textContent = 'Choose or type the reason.'; return; }
-  startEtr(byId(etrId), m, reason); etrDlg.close(); render();
+  if (await post(`/tickets/${etrId}/etr`, { minutes: m, reason }, err)) { etrDlg.close(); render(); }
 });
 
 /* close dialog */
@@ -537,7 +599,7 @@ const dlg = document.getElementById('closeDlg'); let closingId = null;
 function actClose(id) {
   closingId = id; const t = byId(id);
   document.getElementById('closeTitle').textContent = `Service restored: ${t.no}`;
-  document.getElementById('cRestored').value = toInput(Date.now());
+  document.getElementById('cRestored').value = toInput(nowS());
   document.getElementById('cReason').value = ''; document.getElementById('cOther').value = ''; document.getElementById('cErr').textContent = '';
   document.getElementById('cRestOther').value = '';
   const rs = document.getElementById('cRest'); rs.value = (t.etr && [...rs.options].some(o => o.value === t.etr.reason || o.text === t.etr.reason)) ? t.etr.reason : '';
@@ -546,20 +608,19 @@ function actClose(id) {
 function updClosePreview() {
   const t = byId(closingId), r = fromInput(document.getElementById('cRestored').value), box = document.getElementById('cPreview');
   if (r == null) { box.textContent = ''; return; }
-  const held = holdMinutes(t.holds.some(h => h.e == null) ? { holds: t.holds.map(h => ({ ...h, e: h.e ?? r })) } : t, r);
-  const c = calcSLA(t, r, held);
+  const c = NOCSLA.closeCalc(t, r, S.settings);
   box.className = 'preview ' + (c.breach ? 'bad' : 'good');
   box.textContent = `MTTR ${durLong(Math.max(c.mttr, 0))} · ${c.breach ? 'BREACH' : 'NON BREACH'} (limit ${durLong(S.settings.limit)})`;
   document.getElementById('cReasonBox').hidden = !c.breach;
 }
 document.getElementById('cRestored').addEventListener('input', updClosePreview);
 document.getElementById('cCancel').onclick = () => dlg.close();
-document.getElementById('closeForm').addEventListener('submit', e => {
+document.getElementById('closeForm').addEventListener('submit', async e => {
   e.preventDefault();
   const t = byId(closingId), r = fromInput(document.getElementById('cRestored').value), err = document.getElementById('cErr');
   if (r == null) { err.textContent = 'Enter the restored time.'; return; }
   if (r < t.received) { err.textContent = 'Restored time cannot be before the time received.'; return; }
-  const held = holdMinutes({ holds: t.holds.map(h => ({ ...h, e: h.e ?? r })) }, r), c = calcSLA(t, r, held);
+  const c = NOCSLA.closeCalc(t, r, S.settings);
   let reason = '';
   if (c.breach) {
     const sel = document.getElementById('cReason').value;
@@ -568,18 +629,18 @@ document.getElementById('closeForm').addEventListener('submit', e => {
   }
   const rsel = document.getElementById('cRest').value, restReason = rsel === '__other' ? document.getElementById('cRestOther').value.trim() : rsel;
   if (!restReason) { err.textContent = 'Choose or type the reason for restoration.'; return; }
-  closeTicket(t, r, reason, restReason); dlg.close(); render();
+  if (await post(`/tickets/${closingId}/close`, { restored: r, reason, restReason }, err)) { dlg.close(); render(); }
 });
 
 /* new ticket */
 function vNew() {
-  view.innerHTML = `<div class="bar"><h2>New ticket</h2><span class="sub">Screenshot reading comes in phase 3. For now, paste the email text or type the fields.</span></div>
+  view.innerHTML = `<div class="bar"><h2>New ticket</h2><span class="sub">Paste the email text or type the fields.</span></div>
   <form class="f" id="nf">
     <label class="span" for="paste">Paste the escalation email table (optional)<textarea id="paste" placeholder="Ticket ID   EBU2026xx-xxxxxx&#10;Start Time   28/10/2026 10:50:00&#10;Contact number   07xx xxx xxx&#10;Affected Area / Subscribers   Nyamata&#10;Impact   No Internet"></textarea></label>
     <div class="span"><button type="button" class="btn" id="fill">Fill the form from the text</button></div>
     <label for="f_no">Ticket ID<input id="f_no" required></label>
     <label for="f_start">Time created by Veriboard (Start Time)<input type="datetime-local" id="f_start" required></label>
-    <label for="f_rec">Time received<input type="datetime-local" id="f_rec" required value="${toInput(Date.now())}"></label>
+    <label for="f_rec">Time received<input type="datetime-local" id="f_rec" required value="${toInput(nowS())}"></label>
     <label for="f_area">Affected area<input id="f_area"></label>
     <label for="f_impact">Impact<input id="f_impact" placeholder="No Internet"></label>
     <label for="f_contact">Contact number<input id="f_contact"></label>
@@ -594,8 +655,8 @@ function vNew() {
   <h3>Add many tickets at once</h3>
   <form class="f" id="bf">
     <label class="span" for="b_list">One ticket per line: ID, area (optional), impact (optional)<textarea id="b_list" placeholder="EBU2026-000101, Nyamata, No Internet&#10;EBU2026-000102, Kicukiro&#10;EBU2026-000103"></textarea></label>
-    <label for="b_start">Time created by Veriboard (same for all)<input type="datetime-local" id="b_start" value="${toInput(Date.now())}" required></label>
-    <label for="b_rec">Time received (same for all)<input type="datetime-local" id="b_rec" value="${toInput(Date.now())}" required></label>
+    <label for="b_start">Time created by Veriboard (same for all)<input type="datetime-local" id="b_start" value="${toInput(nowS())}" required></label>
+    <label for="b_rec">Time received (same for all)<input type="datetime-local" id="b_rec" value="${toInput(nowS())}" required></label>
     <label class="span" for="b_etaOn" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="b_etaOn" style="width:auto" checked> Start the ETA countdown for all of them, in minutes:
       <input type="number" id="b_eta" min="1" max="600" value="${S.settings.eta}" style="width:80px"></label>
     <div class="err span" id="bErr" role="alert"></div>
@@ -613,29 +674,27 @@ function vNew() {
     $('f_impact').value = grab(/Impact[^\n\S]*[:\t ]\s*([^\n]+)/i) || $('f_impact').value;
     $('f_area').value = grab(/Affected\s*Area[^\n]*?[:\t]\s*([^\n]+)/i) || $('f_area').value;
   };
-  $('nf').addEventListener('submit', e => {
+  $('nf').addEventListener('submit', async e => {
     e.preventDefault();
     const no = $('f_no').value.trim(), s = fromInput($('f_start').value), r = fromInput($('f_rec').value);
     if (S.tickets.some(t => t.no === no)) { $('nErr').textContent = 'A ticket with this ID already exists.'; return; }
     if (s == null || r == null) { $('nErr').textContent = 'Enter both times.'; return; }
     const eta = parseInt($('f_eta').value, 10);
-    const t = addTicket({ no, start: s, received: r, area: $('f_area').value.trim(), impact: $('f_impact').value.trim(), contact: $('f_contact').value.trim(), domain: $('f_domain').value.trim(), group: $('f_group').value.trim() });
-    if ($('f_etaOn').checked && eta > 0) startEta(t, eta);
+    const res = await post('/tickets', { no, start: s, received: r, area: $('f_area').value.trim(), impact: $('f_impact').value.trim(), contact: $('f_contact').value.trim(), domain: $('f_domain').value.trim(), group: $('f_group').value.trim(), etaMinutes: $('f_etaOn').checked && eta > 0 ? eta : 0 }, $('nErr'));
+    if (!res) return; const t = res.ticket;
     if (e.submitter && e.submitter.id === 'saveMore') {
       ['f_no', 'f_area', 'f_impact', 'f_contact', 'f_domain', 'paste'].forEach(id => $(id).value = '');
-      $('f_start').value = ''; $('f_rec').value = toInput(Date.now()); $('nErr').textContent = '';
+      $('f_start').value = ''; $('f_rec').value = toInput(nowS()); $('nErr').textContent = '';
       $('nOk').textContent = `Saved ${no}${t.eta ? ' with ETA ' + eta + ' min' : ''}. Add the next one.`; $('f_no').focus();
     } else location.hash = 'board';
   });
-  $('bf').addEventListener('submit', e => {
+  $('bf').addEventListener('submit', async e => {
     e.preventDefault();
     const s = fromInput($('b_start').value), r = fromInput($('b_rec').value), eta = parseInt($('b_eta').value, 10), err = $('bErr');
     const lines = $('b_list').value.split('\n').map(l => l.trim()).filter(Boolean).map(l => l.split(/[,\t]/).map(x => x.trim()));
     if (!lines.length) { err.textContent = 'Type at least one ticket ID.'; return; }
     if (s == null || r == null) { err.textContent = 'Enter both times.'; return; }
-    const seen = new Set(), bad = lines.map(l => l[0]).filter(no => { const d = S.tickets.some(t => t.no === no) || seen.has(no); seen.add(no); return d; });
-    if (bad.length) { err.textContent = `These IDs already exist or are repeated: ${bad.join(', ')}. Fix them and try again.`; return; }
-    lines.forEach(l => { const t = addTicket({ no: l[0], start: s, received: r, area: l[1] || '', impact: l[2] || '' }); if ($('b_etaOn').checked && eta > 0) startEta(t, eta); });
+    if (!(await post('/tickets/bulk', { tickets: lines.map(l => ({ no: l[0], area: l[1] || '', impact: l[2] || '' })), start: s, received: r, etaMinutes: $('b_etaOn').checked && eta > 0 ? eta : 0 }, err))) return;
     location.hash = 'board';
   });
 }
@@ -650,9 +709,9 @@ function reportData(from, to) {
   return { rows, open, cutoff, avg: avg(rows), mtd: avg(mtdRows), br: rows.filter(t => t.breach).length };
 }
 function vReports() {
-  const today = dayKey(Date.now());
-  if (!S.range) S.range = { from: today, to: today };
-  const { from, to } = S.range, d = reportData(from, to), n = d.rows.length;
+  const today = dayKey(nowS());
+  if (!P.range) P.range = { from: today, to: today };
+  const { from, to } = P.range, d = reportData(from, to), n = d.rows.length;
   const head = ['Ticket no','Area','Time created by Veriboard','Time received','Wastage (min)','Time hold','Time resumed','Time held (min)','Time service restored','Reason for restoration','MTTR','Breach / non breach','Reason for breach'];
   const dt2 = ms => { if (ms == null) return ''; const x = fmtDT(ms).split(' '); return `<span class="dt"><span class="d">${x[0]}</span><span class="t">${x[1]}</span></span>`; };
   const body = d.rows.map(t => {
@@ -679,9 +738,9 @@ function vReports() {
   ${d.open.length ? `<div class="tablewrap"><table><thead><tr><th>Ticket no</th><th>Area</th><th>Time received</th><th>SLA clock start</th><th>SLA time left</th></tr></thead><tbody>${openRows}</tbody></table></div>` : `<div class="empty">None.</div>`}
   <p class="sub" id="csvNote"></p>`;
   view.querySelectorAll('table.rep tbody tr').forEach(tr => tr.querySelectorAll('td').forEach((td, i) => td.setAttribute('data-label', head[i] || '')));
-  const set = () => { S.range = { from: document.getElementById('rf').value, to: document.getElementById('rt').value }; if (S.range.to < S.range.from) S.range.to = S.range.from; save(); render(); };
+  const set = () => { P.range = { from: document.getElementById('rf').value, to: document.getElementById('rt').value }; if (P.range.to < P.range.from) P.range.to = P.range.from; saveP(); render(); };
   document.getElementById('rf').onchange = set; document.getElementById('rt').onchange = set;
-  document.getElementById('rToday').onclick = () => { S.range = { from: today, to: today }; save(); render(); };
+  document.getElementById('rToday').onclick = () => { P.range = { from: today, to: today }; saveP(); render(); };
   document.getElementById('rCopy').onclick = () => {
     const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const csv = [head.map(q).join(',')].concat(d.rows.map(t => { const hs = t.holds.slice().sort((a, b) => a.s - b.s);
@@ -692,31 +751,18 @@ function vReports() {
 }
 
 /* sample check: the six rows from the tracker sheet */
-const SAMPLES = [
-  ['SAMPLE-01','31/07/2026 19:38','31/07/2026 19:43',['01/08/2026 07:00','01/08/2026 07:45',43],'01/08/2026 10:31','Client does not pick up phone',168,true],
-  ['SAMPLE-02','31/07/2026 19:03','31/07/2026 19:06',null,'01/08/2026 09:32','Fiber cut',152,true],
-  ['SAMPLE-03','31/07/2026 18:42','31/07/2026 20:18',null,'01/08/2026 12:16','Assistance from the BO',316,true],
-  ['SAMPLE-04','31/07/2026 18:03','31/07/2026 18:08',null,'01/08/2026 08:33','',93,false],
-  ['SAMPLE-05','31/07/2026 13:22','31/07/2026 13:28',null,'31/07/2026 15:59','Client does not pick up phone',151,true],
-  ['SAMPLE-06','31/07/2026 12:40','31/07/2026 12:43',null,'31/07/2026 13:35','',52,false]];
-const dmy = s => { const m = /(\d+)\/(\d+)\/(\d+) (\d+):(\d+)/.exec(s); return Date.UTC(+m[3], m[2]-1, +m[1], +m[4], +m[5]) - OFF; };
+const SAMPLES = NOCSLA.SAMPLES, dmy = NOCSLA.dmy;
 function vSamples() {
   view.innerHTML = `<div class="bar"><h2>Sample check</h2><button class="btn primary" id="load">Load the six rows into the board and report</button></div>
   <p class="sub" style="max-width:70ch">Rebuilds the six rows of the 31/07/2026 and 01/08/2026 tracker sheet and compares every MTTR and breach value with the sheet. Sample 05 uses 13:22 as the creation time, because the sheet's 21/07 is a typing error (a 6 minute wastage means 31/07 13:22). Sample 01 uses the sheet's 43 minutes held instead of end minus start.</p>
   <div class="tablewrap"><table><thead><tr><th>Row</th><th>Wastage (min)</th><th>Held (min)</th><th>MTTR here</th><th>MTTR in sheet</th><th>Result here</th><th>Result in sheet</th><th>Match</th></tr></thead><tbody>
-  ${SAMPLES.map(s => { const t = { start: dmy(s[1]), received: dmy(s[2]) }, held = s[3] ? s[3][2] : 0, r = calcSLA(t, dmy(s[4]), held), ok = r.mttr === s[6] && r.breach === s[7];
+  ${SAMPLES.map(s => { const r = NOCSLA.closeCalc(NOCSLA.sampleTicket(s), dmy(s[4]), S.settings), held = r.held, ok = r.mttr === s[6] && r.breach === s[7];
     return `<tr><td>${s[0]}</td><td>${r.wastage}</td><td>${held}</td><td>${durHM(r.mttr)} (${r.mttr})</td><td>${durHM(s[6])} (${s[6]})</td><td>${r.breach ? 'BREACH' : 'NON BREACH'}</td><td>${s[7] ? 'BREACH' : 'NON BREACH'}</td><td class="${ok ? 'ok' : 'mis'}"><b>${ok ? 'OK' : 'MISMATCH'}</b></td></tr>`; }).join('')}
   </tbody></table></div>
   <p class="sub">The check uses your current settings (limit ${durLong(S.settings.limit)}, working hours ${S.settings.ws} to ${S.settings.we}). Change them and watch which rows break.</p>`;
-  document.getElementById('load').onclick = () => {
-    S.tickets = S.tickets.filter(t => !t.no.startsWith('SAMPLE-'));
-    SAMPLES.forEach(s => {
-      const t = addTicket({ no: s[0], start: dmy(s[1]), received: dmy(s[2]), area: 'Sample', impact: 'No Internet' });
-      if (s[3]) { startHold(t, dmy(s[3][0]), 'Customer unreachable', s[3][2]); resumeHold(t, dmy(s[3][1])); }
-      closeTicket(t, dmy(s[4]), s[7] ? s[5] : '', s[7] ? 'Fiber repaired or spliced' : 'Customer power restored');
-    });
-    addTicket({ no: 'SAMPLE-07', start: dmy('01/08/2026 15:10'), received: dmy('01/08/2026 15:15'), area: 'Sample', impact: 'No Internet' });
-    S.range = { from: '2026-07-31', to: '2026-08-01' }; save(); location.hash = 'reports';
+  document.getElementById('load').onclick = async () => {
+    if (!(await post('/samples/load', {}))) return;
+    P.range = { from: '2026-07-31', to: '2026-08-01' }; saveP(); await refresh(true); location.hash = 'reports';
   };
 }
 
@@ -735,7 +781,7 @@ function vSettings() {
   <div class="f" id="sound">
     <label for="s_sound">Sound that rings<select id="s_sound"><option value="beep">Loud beep</option><option value="voice" ${voiceData ? '' : 'disabled'}>My voice message${voiceData ? '' : ' (record or upload one first)'}</option></select></label>
     <label for="s_vol">Loudness: <b id="volTxt">×${vol()}</b><input type="range" id="s_vol" min="1" max="4" step="0.5" value="${vol()}"></label>
-    <label class="span" for="s_speak" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="s_speak" style="width:auto" ${S.settings.speak !== false ? 'checked' : ''}> Speak the ticket number, area and what to do before the sound, and repeat every 20 seconds</label>
+    <label class="span" for="s_speak" style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="s_speak" style="width:auto" ${P.speak !== false ? 'checked' : ''}> Speak the ticket number, area and what to do before the sound, and repeat every 20 seconds</label>
     <div class="span row">
       <button class="btn primary" type="button" id="recBtn">Record my voice</button>
       <label class="btn" for="vFile" style="flex-direction:row;display:inline-block;cursor:pointer">Upload an audio file</label>
@@ -747,22 +793,22 @@ function vSettings() {
     <div class="sub span" id="vMsg" role="status">${voiceData ? 'A voice message is saved in this browser.' : 'Say something like: "Ticket alarm. Call the field team now." Up to 15 seconds.'} Loudness above ×1 boosts the sound; keep the phone or computer volume up too.</div>
   </div>
   <h3>Data</h3>
-  <p class="sub" style="max-width:70ch">This prototype keeps its data in this browser only. It does not reach other devices or other people, and the alarm only rings while this page is open. The real system moves the timers to a server.</p>
-  <button class="btn danger" id="wipe">Delete all tickets in this browser</button> <span id="wipeNote" class="sub"></span>`;
-  document.getElementById('sf').addEventListener('submit', e => {
-    e.preventDefault();
-    S.settings = { ...S.settings, limit: +document.getElementById('s_limit').value || 120, eta: +document.getElementById('s_eta').value || 50, ws: document.getElementById('s_ws').value || '07:00', we: document.getElementById('s_we').value || '18:00' };
-    save(); document.getElementById('sOk').textContent = 'Saved. Closed tickets keep the values they were closed with.';
+  <p class="sub" style="max-width:70ch">Tickets, history and the four settings above are stored in the shared database, so every screen and every person sees the same data. Your alarm sound, voice message and loudness stay in this browser only.</p>
+  ${(() => { const lg = legacyTickets(); return lg.length ? `<p class="sub" style="max-width:70ch">This browser still holds <b>${lg.length}</b> ticket(s) saved by the old version${flag(DONEKEY) ? ' (already imported once; importing again skips tickets that exist)' : ''}. Import copies them into the shared database; it does not delete them from this browser.</p><button class="btn primary" id="impBtn">Import ${lg.length} ticket(s) into the shared database</button> <span id="impNote" class="sub" role="status"></span>` : '<p class="sub">No tickets from the old version are saved in this browser.</p>'; })()}`;
+  document.getElementById('sf').addEventListener('submit', async e => {
+    e.preventDefault(); const ok = document.getElementById('sOk');
+    const r = await act(() => api('PUT', '/settings', { limit: +document.getElementById('s_limit').value || 120, eta: +document.getElementById('s_eta').value || 50, ws: document.getElementById('s_ws').value || '07:00', we: document.getElementById('s_we').value || '18:00' }), ok);
+    if (r) { S.settings = r.settings; ok.textContent = 'Saved for everyone. Closed tickets keep the values they were closed with.'; }
   });
   const $ = id => document.getElementById(id), msg = m => { $('vMsg').textContent = m; };
   $('s_sound').value = useVoice() ? 'voice' : 'beep';
-  $('s_sound').onchange = e => { S.settings.sound = e.target.value; save(); };
-  $('s_speak').onchange = e => { S.settings.speak = e.target.checked; save(); };
-  $('s_vol').oninput = e => { S.settings.vol = +e.target.value; $('volTxt').textContent = '×' + e.target.value; save(); };
+  $('s_sound').onchange = e => { P.sound = e.target.value; saveP(); };
+  $('s_speak').onchange = e => { P.speak = e.target.checked; saveP(); };
+  $('s_vol').oninput = e => { P.vol = +e.target.value; $('volTxt').textContent = '×' + e.target.value; saveP(); };
   const keep = blob => {
     if (blob.size > 1.5e6) { msg('That file is too large for this browser. Use a clip under about 15 seconds.'); return; }
     const fr = new FileReader();
-    fr.onload = () => { try { localStorage.setItem(VKEY, fr.result); voiceData = fr.result; voiceBuf = null; S.settings.sound = 'voice'; save(); vSettings(); $('vMsg').textContent = 'Voice saved. Press Test the alarm to hear it.'; }
+    fr.onload = () => { try { localStorage.setItem(VKEY, fr.result); voiceData = fr.result; voiceBuf = null; P.sound = 'voice'; saveP(); vSettings(); $('vMsg').textContent = 'Voice saved. Press Test the alarm to hear it.'; }
       catch (e) { msg('Could not save the voice in this browser (storage full or blocked).'); } };
     fr.readAsDataURL(blob);
   };
@@ -780,32 +826,19 @@ function vSettings() {
   };
   $('vFile').onchange = e => { const f = e.target.files[0]; if (f) keep(f); };
   $('vPlay').onclick = async () => { ensureAudio(); const b = await loadVoice(); if (b) playBuf(b); else msg('This audio format cannot be played here. Try an MP3 or WAV file.'); };
-  $('vClear').onclick = () => { try { localStorage.removeItem(VKEY); } catch (e) {} voiceData = null; voiceBuf = null; S.settings.sound = 'beep'; save(); vSettings(); };
+  $('vClear').onclick = () => { try { localStorage.removeItem(VKEY); } catch (e) {} voiceData = null; voiceBuf = null; P.sound = 'beep'; saveP(); vSettings(); };
   $('vTest').onclick = () => { ensureAudio(); showAlarm(null, 'This is a test alarm.'); };
-  let armed = false;
-  document.getElementById('wipe').onclick = e => {
-    if (!armed) { armed = true; e.target.textContent = 'Click again to confirm'; return; }
-    S.tickets = []; S.range = null; save(); document.getElementById('wipeNote').textContent = 'All tickets deleted.'; e.target.textContent = 'Delete all tickets in this browser'; armed = false;
-  };
+  const ib = document.getElementById('impBtn'); if (ib) ib.onclick = () => importLegacy(document.getElementById('impNote'));
 }
 
-/* ===== Live tick: updates numbers in place, never rebuilds forms ===== */
-function refreshList() { if (current === 'board') { vBoard(); return true; } if (current === 'search') { paintResults(); return true; } return false; }
+/* ===== Live tick: updates numbers in place, never rebuilds forms. Timers are run by the server; this only shows them. ===== */
 function tick() {
-  const now = Date.now();
+  const now = nowS();
   document.getElementById('clock').textContent = `Kigali ${fmtDT(now)}:${p2(kig(now).getUTCSeconds())}`;
   S.tickets.forEach(t => {
     if (t.status === 'restored') return;
-    if (t.eta && t.eta.state === 'running' && now >= t.eta.endsAt) {
-      t.eta.state = 'fired'; logEv(t, 'alarm fired'); save();
-      if (!document.getElementById('alarm').classList.contains('on')) showAlarm(t);
-      if (refreshList()) return;
-    }
-    if (t.etr && t.etr.state === 'running' && now >= t.etr.endsAt) {
-      t.etr.state = 'fired'; logEv(t, 'ETR passed'); save();
-      if (!document.getElementById('alarm').classList.contains('on')) showAlarm(t, null, 'etr');
-      if (refreshList()) return;
-    }
+    // A timer ran out: ask the server now, so every screen rings within a second or two instead of waiting for the next poll.
+    if (((t.eta && t.eta.state === 'running' && now >= t.eta.endsAt) || (t.etr && t.etr.state === 'running' && now >= t.etr.endsAt)) && now - nudged > 3000) { nudged = now; refresh(true); }
     if (current !== 'board' && current !== 'search') return;
     const sla = document.querySelector(`[data-sla="${t.id}"]`); if (!sla) return;
     const left = slaLeftMin(t, now), pct = (S.settings.limit - left) / S.settings.limit;
@@ -827,7 +860,10 @@ function tick() {
   });
 }
 setInterval(tick, 1000);
+setInterval(() => refresh(), 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 route();
+refresh();
 </script>
 </body>
 </html>

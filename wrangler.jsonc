@@ -1,5 +1,18 @@
 {
   "name": "noc-ticket-alarm1",
+  "main": "src/index.js",
   "compatibility_date": "2026-12-01",
-  "assets": { "directory": "./public" }
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // Only /api/* runs the Worker. Everything else is a plain static file.
+    "run_worker_first": ["/api/*"]
+  },
+
+  // ---- Shared database (D1) ----
+  // Until the next line is switched on, the site shows "The shared database is not connected yet".
+  // To switch it on: create the database in the Cloudflare dashboard (README, "Phase 1 setup"),
+  // then delete the two slashes at the start of the line below and replace PUT-YOUR-DATABASE-ID-HERE with its Database ID.
+  // "d1_databases": [{ "binding": "DB", "database_name": "noc-tickets", "database_id": "PUT-YOUR-DATABASE-ID-HERE" }]
 }
