@@ -1,8 +1,8 @@
 {
-  // Local testing only (npm run dev). Uses a throw-away local D1 database. Never used for the real deploy.
+  // Local testing only (npm run dev). Points at test/mock-supabase.mjs. The keys below are fake test values. Never used for the real deploy.
   "name": "noc-ticket-alarm1-dev",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
-  "d1_databases": [{ "binding": "DB", "database_name": "noc-tickets-local", "database_id": "00000000-0000-0000-0000-000000000000" }]
+  "vars": { "SUPABASE_URL": "http://localhost:9999", "SUPABASE_ANON_KEY": "anon-test-key", "SUPABASE_SERVICE_ROLE_KEY": "service-test-key", "ADMIN_EMAIL": "elvaseth12@gmail.com" }
 }

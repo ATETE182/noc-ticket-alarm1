@@ -36,6 +36,12 @@ nav{display:flex;flex-wrap:wrap;gap:4px}
 nav a{color:var(--accent-ink);text-decoration:none;padding:6px 12px;border-radius:6px;opacity:.85;font-weight:500}
 nav a[aria-current="page"]{background:rgba(255,255,255,.2);opacity:1}
 .clock{margin-left:auto;font-family:var(--mono);font-size:13px}
+.who{font-size:12px;font-family:var(--mono);opacity:.9}
+#signout{color:var(--ink)}
+[hidden]{display:none !important}
+#idleWarn{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:70;background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn);padding:10px 14px;border-radius:8px;display:flex;gap:12px;align-items:center;font-weight:600;max-width:calc(100% - 24px)}
+.login{max-width:460px;margin:34px auto}.login h2{font-size:21px;margin-bottom:8px}.login p{margin:0 0 12px}
+.by{color:var(--muted)}
 .conn{font-size:12px;font-weight:600;background:rgba(0,0,0,.28);padding:2px 9px;border-radius:99px}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);max-width:min(560px,calc(100% - 32px));background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px;z-index:60;display:none;font-weight:500}
 #toast.on{display:block}
@@ -116,19 +122,22 @@ dialog form{display:grid;gap:12px}
 <body>
 <header>
   <h1>NOC TICKET ALARM</h1>
-  <nav id="nav" aria-label="Sections">
+  <nav id="nav" aria-label="Sections" hidden>
     <a href="#board" data-v="board">Board</a>
     <a href="#search" data-v="search">Search</a>
     <a href="#new" data-v="new">New ticket</a>
     <a href="#reports" data-v="reports">Reports</a>
     <a href="#samples" data-v="samples">Sample check</a>
     <a href="#settings" data-v="settings">Settings</a>
+    <a href="#users" data-v="users" id="navUsers" hidden>Users</a>
   </nav>
   <span class="conn" id="conn" hidden></span>
+  <span class="who" id="who" hidden></span><button class="btn sm" id="signout" hidden>Sign out</button>
   <div class="clock" id="clock" aria-label="Current time in Kigali"></div>
 </header>
 <main id="view"></main>
 <div id="toast" role="alert" aria-live="assertive"></div>
+<div id="idleWarn" role="alert" hidden><span id="idleTxt"></span><button class="btn sm primary" id="idleStay">Stay signed in</button></div>
 
 <div id="alarm" role="alertdialog" aria-labelledby="alarmTitle">
   <div class="box">
@@ -244,9 +253,9 @@ try {
     if (o) { ['vol', 'sound', 'speak'].forEach(k => { if (o.settings && o.settings[k] !== undefined) P[k] = o.settings[k]; }); P.range = o.range || null; } }
 } catch (e) {}
 const saveP = () => { try { localStorage.setItem(PKEY, JSON.stringify(P)); } catch (e) {} };
-let S = { settings: { ...NOCSLA.DEFAULT_SETTINGS }, tickets: [], ready: false, error: null, offset: 0 };
+let S = { settings: { ...NOCSLA.DEFAULT_SETTINGS, idle: 60 }, tickets: [], found: [], pending: 0, ready: false, error: null, offset: 0 };
 const nowS = () => Date.now() + S.offset;                 // server time, so every screen counts down the same clock
-const byId = id => S.tickets.find(t => t.id === id);
+const byId = id => S.tickets.find(t => t.id === id) || S.found.find(t => t.id === id);
 const nightRule = ms => NOCSLA.nightRule(ms, S.settings);
 const holdMinutes = NOCSLA.holdMinutes;
 const slaLeftMin = (t, now) => NOCSLA.slaLeftMin(t, now, S.settings);
@@ -256,13 +265,120 @@ function legacyTickets() { try { const o = JSON.parse(localStorage.getItem(OLDKE
 const flag = k => { try { return localStorage.getItem(k) === '1'; } catch (e) { return false; } };
 const setFlag = k => { try { localStorage.setItem(k, '1'); } catch (e) {} };
 
-/* ===== Talking to the server ===== */
+/* ===== Signing in. Supabase emails a one-time code. The login is kept in sessionStorage: closing the tab or the browser signs you out,
+   a page refresh keeps you in. No ticket data is requested or shown until the server says this user is approved. ===== */
+const SKEY = 'noc_session_v1';
+let CFG = null, SESS = null, ME = null, APP = false, lastActive = Date.now(), waitTimer = null;
+try { SESS = JSON.parse(sessionStorage.getItem(SKEY) || 'null'); } catch (e) {}
+const saveSess = v => { SESS = v; try { v ? sessionStorage.setItem(SKEY, JSON.stringify(v)) : sessionStorage.removeItem(SKEY); } catch (e) {} };
+const role = () => ME && ME.role, isSup = () => ['supervisor', 'admin'].includes(role()), isAdmin = () => role() === 'admin';
+const idleMs = () => (S.settings.idle || 60) * 60000;
+async function gotrue(path, body) {
+  const r = await fetch(CFG.supabaseUrl + '/auth/v1' + path, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: CFG.anonKey }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(r.status === 429 ? 'Too many tries. Wait a minute, then try again.' : (j.msg || j.error_description || j.message || 'Sign-in problem. Try again.')); e.status = r.status; throw e; }
+  return j;
+}
+const sessFrom = j => ({ access: j.access_token, refresh: j.refresh_token, exp: j.expires_at ? j.expires_at * 1000 : Date.now() + (j.expires_in || 3600) * 1000 });
+/* Returns a valid access token. It refreshes the token only while the user is active, so an idle or sleeping screen cannot keep itself signed in. */
+async function accessToken() {
+  if (!SESS) return null;
+  if (Date.now() - lastActive >= idleMs()) { signOut(`You were signed out after ${Math.round(idleMs() / 60000)} minutes without activity.`); return null; }
+  if (SESS.exp - Date.now() < 120000) {
+    try { saveSess(sessFrom(await gotrue('/token?grant_type=refresh_token', { refresh_token: SESS.refresh }))); }
+    catch (e) { if (e.status && e.status < 500 && e.status !== 429) { signOut('Your sign-in expired. Sign in again.'); return null; } }
+  }
+  return SESS && SESS.access;
+}
 async function api(method, path, body) {
-  const r = await fetch('/api' + path, { method, cache: 'no-store', headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
+  const tok = await accessToken();
+  if (!tok) { const e = new Error('Sign in to continue.'); e.status = 401; throw e; }
+  const r = await fetch('/api' + path, { method, cache: 'no-store', headers: { Authorization: 'Bearer ' + tok, ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }) }, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
   let j = null; try { j = await r.json(); } catch (e) {}
+  if (r.status === 401) signOut('Your sign-in has expired. Sign in again.');
   if (!r.ok) { const e = new Error((j && j.error) || `Server problem (${r.status}).`); e.status = r.status; e.code = j && j.code; throw e; }
   return j;
 }
+async function signOut(msg) {
+  const tok = SESS && SESS.access; saveSess(null); ME = null; clearInterval(waitTimer);
+  S.ready = false; S.tickets = []; S.found = []; S.error = null; dirty = false; REP = null; USERS = null; hideAlarm(); setApp(false);
+  document.getElementById('idleWarn').hidden = true;
+  if (tok && CFG) fetch(CFG.supabaseUrl + '/auth/v1/logout?scope=local', { method: 'POST', headers: { apikey: CFG.anonKey, Authorization: 'Bearer ' + tok } }).catch(() => {});
+  showLogin(msg);
+}
+['pointerdown', 'keydown', 'touchstart', 'scroll', 'wheel'].forEach(ev => addEventListener(ev, () => { lastActive = Date.now(); }, { capture: true, passive: true }));
+setInterval(() => {                       // idle sign-out: clicks, keys, touch and scrolling count as activity; a hidden tab does NOT sign out
+  if (!SESS) return;
+  const idle = Date.now() - lastActive, lim = idleMs(), w = document.getElementById('idleWarn');
+  if (idle >= lim) { signOut(`You were signed out after ${Math.round(lim / 60000)} minutes without activity.`); return; }
+  w.hidden = idle < lim - 60000;
+  if (!w.hidden) document.getElementById('idleTxt').textContent = `Signing out in ${Math.ceil((lim - idle) / 1000)} s because nothing was touched.`;
+}, 1000);
+document.getElementById('idleStay').onclick = () => { lastActive = Date.now(); document.getElementById('idleWarn').hidden = true; };
+document.getElementById('signout').onclick = () => signOut();
+
+function setApp(on) {
+  APP = on; document.getElementById('nav').hidden = !on;
+  const who = document.getElementById('who'), so = document.getElementById('signout');
+  who.hidden = so.hidden = !on || !ME; if (ME) who.textContent = `${ME.name} · ${ME.role}`;
+  const nu = document.getElementById('navUsers'); nu.hidden = !(on && isAdmin()); nu.textContent = S.pending ? `Users (${S.pending})` : 'Users';
+}
+let loginEmail = '';
+function showLogin(msg) {
+  setApp(false); loginEmail = '';
+  view.innerHTML = `<div class="login"><h2>Sign in</h2>
+    <p class="sub">Enter your email. We send you a one-time code. If you have not used this system before, the admin must approve your request before you can see any tickets.</p>
+    ${msg ? `<div class="notice">${esc(msg)}</div>` : ''}
+    <form class="f" id="lf" style="grid-template-columns:1fr"><label for="lEmail">Email<input id="lEmail" type="email" autocomplete="email" required></label>
+      <div class="err" id="lErr" role="alert"></div><div class="row"><button class="btn primary" type="submit">Send me a code</button></div></form></div>`;
+  document.getElementById('lEmail').focus();
+  document.getElementById('lf').onsubmit = async e => {
+    e.preventDefault(); const em = document.getElementById('lEmail').value.trim().toLowerCase(), err = document.getElementById('lErr');
+    err.textContent = ''; const btn = e.submitter; btn.disabled = true;
+    try { await gotrue('/otp', { email: em, create_user: true }); loginEmail = em; showCode(); }
+    catch (x) { err.textContent = x.status ? x.message : 'Cannot reach the sign-in service. Check the connection.'; btn.disabled = false; }
+  };
+}
+function showCode() {
+  view.innerHTML = `<div class="login"><h2>Enter your code</h2><p class="sub">We sent a code to <b>${esc(loginEmail)}</b>. It can take a minute. Check the spam folder too.</p>
+    <form class="f" id="cf" style="grid-template-columns:1fr"><label for="lCode">Code from the email<input id="lCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,10}" maxlength="10" required></label>
+      <div class="err" id="lErr" role="alert"></div>
+      <div class="row"><button class="btn primary" type="submit">Sign in</button><button class="btn" type="button" id="lResend">Send a new code</button><button class="btn" type="button" id="lOther">Use another email</button></div></form></div>`;
+  document.getElementById('lCode').focus();
+  const err = document.getElementById('lErr');
+  document.getElementById('lOther').onclick = () => showLogin();
+  const rs = document.getElementById('lResend'); let wait = 60; rs.disabled = true;
+  const tm = setInterval(() => { if (!document.body.contains(rs)) { clearInterval(tm); return; } wait--; rs.textContent = wait > 0 ? `Send a new code (${wait})` : 'Send a new code'; if (wait <= 0) { rs.disabled = false; clearInterval(tm); } }, 1000);
+  rs.onclick = async () => { rs.disabled = true; try { await gotrue('/otp', { email: loginEmail, create_user: true }); err.textContent = 'A new code was sent.'; } catch (x) { err.textContent = x.message; } };
+  document.getElementById('cf').onsubmit = async e => {
+    e.preventDefault(); err.textContent = ''; const btn = e.submitter; btn.disabled = true; const token = document.getElementById('lCode').value.trim();
+    try {
+      let j; try { j = await gotrue('/verify', { type: 'email', email: loginEmail, token }); } catch (x) { if (x.status === 429 || x.status >= 500) throw x; try { j = await gotrue('/verify', { type: 'signup', email: loginEmail, token }); } catch (y) { throw x; } }
+      saveSess(sessFrom(j)); lastActive = Date.now(); enter(true);
+    } catch (x) { err.textContent = x.status === 429 ? x.message : x.status ? 'That code is wrong or has expired. Send a new one.' : 'Cannot reach the sign-in service.'; btn.disabled = false; }
+  };
+}
+async function enter(fresh) {
+  let j;
+  try { j = await api('GET', '/me'); } catch (e) { if (!SESS) return; view.innerHTML = `<div class="login"><div class="notice"><span>${esc(e.status ? e.message : 'Cannot reach the server.')}</span><button class="btn sm" onclick="enter()">Try again</button><button class="btn sm" onclick="signOut()">Sign out</button></div></div>`; return; }
+  ME = j.me; if (fresh) api('POST', '/session', {}).catch(() => {});
+  if (ME.status === 'approved') startApp(); else showWaiting();
+}
+function showWaiting() {
+  setApp(false); clearInterval(waitTimer); const pend = ME.status === 'pending';
+  view.innerHTML = `<div class="login"><h2>${pend ? 'Waiting for admin approval' : 'No access'}</h2>
+    <p>${pend ? `Your request for <b>${esc(ME.email)}</b> was received. You will see no tickets until the admin approves it. This page checks by itself every 15 seconds.` : `The account <b>${esc(ME.email)}</b> does not have access. Ask the admin.`}</p>
+    <div class="row"><button class="btn" id="wCheck">Check now</button><button class="btn" id="wOut">Sign out</button></div></div>`;
+  document.getElementById('wCheck').onclick = () => enter(); document.getElementById('wOut').onclick = () => signOut();
+  if (pend) waitTimer = setInterval(async () => { if (!SESS) { clearInterval(waitTimer); return; } try { const j = await api('GET', '/me'); if (j.me.status !== 'pending') { clearInterval(waitTimer); enter(); } } catch (e) {} }, 15000);
+}
+function startApp() { clearInterval(waitTimer); S.ready = false; setApp(true); route(); refresh(true); }
+async function boot() {
+  try { const r = await fetch('/api/config', { cache: 'no-store' }), j = await r.json(); if (!r.ok) throw Object.assign(new Error(j.error), { code: j.code }); CFG = j; }
+  catch (e) { view.innerHTML = `<div class="login"><div class="notice"><span>${e.code === 'not_configured' ? '<b>The site is not connected to Supabase yet.</b> The administrator must add the Supabase address and keys in Cloudflare (see the README, "Connect Supabase").' : '<b>Cannot reach the server.</b> Check the connection and reload the page.'}</span></div></div>`; return; }
+  if (SESS) enter(); else showLogin();
+}
+
 let toastTimer = null;
 function toast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('on'), 6000); }
 /* Runs a server call. On failure the message goes to errEl (inside a dialog or form) or to a toast, and the screen is refreshed if the ticket changed under us. */
@@ -275,7 +391,7 @@ async function act(fn, errEl) {
     return null;
   }
 }
-function applyTicket(t) { const i = S.tickets.findIndex(x => x.id === t.id); if (i >= 0) S.tickets[i] = t; else S.tickets.push(t); }
+function applyTicket(t) { const i = S.tickets.findIndex(x => x.id === t.id); if (i >= 0) S.tickets[i] = t; else S.tickets.push(t); const k = S.found.findIndex(x => x.id === t.id); if (k >= 0) S.found[k] = t; }
 function applyTickets(list) { list.forEach(applyTicket); }
 async function post(path, body, errEl) { const r = await act(() => api('POST', path, body), errEl); if (!r) return null; if (r.ticket) applyTicket(r.ticket); if (r.tickets) applyTickets(r.tickets); return r; }
 
@@ -283,14 +399,19 @@ async function post(path, body, errEl) { const r = await act(() => api('POST', p
    and nothing is being typed, so a refresh never wipes a half-written form. */
 let lastSig = '', dirty = false, refreshing = false, nudged = 0;
 async function refresh(force) {
-  if (refreshing) return; refreshing = true;
+  if (!APP || !SESS || refreshing) return; refreshing = true;
   try {
     const j = await api('GET', '/state');
     S.settings = j.settings; S.tickets = j.tickets; S.offset = j.now - Date.now(); S.error = null;
-    const sig = JSON.stringify([j.settings, j.tickets]), first = !S.ready;
+    if (j.me && ME && (j.me.role !== ME.role)) { ME = j.me; dirty = true; }
+    if ((j.pending || 0) !== S.pending) { S.pending = j.pending || 0; }
+    setApp(true);
+    const sig = JSON.stringify([j.settings, j.tickets, S.pending, ME && ME.role]), first = !S.ready;
     S.ready = true; setConn(true);
     if (first) { lastSig = sig; render(); } else if (sig !== lastSig || force) { lastSig = sig; dirty = true; }
   } catch (e) {
+    if (e.status === 403 && e.code === 'not_approved') { refreshing = false; enter(); return; }
+    if (e.status === 401) { refreshing = false; return; }
     setConn(false);
     if (!S.ready) { S.error = e; render(); }
   } finally { refreshing = false; }
@@ -308,7 +429,7 @@ function repaint() {
     const open = openSorted(), grid = document.getElementById('grid');
     if (!!grid !== open.length > 0 || !grid) { vBoard(); return; }
     grid.innerHTML = gridHTML(); document.getElementById('bcount').textContent = boardCounts(); updBulk(); tick();
-  } else if (current === 'search') paintResults();
+  } else if (current === 'search') runSearch();
   else if (current === 'reports') vReports();
 }
 
@@ -422,16 +543,17 @@ async function importLegacy(noteEl) {
 const view = document.getElementById('view');
 let current = 'board';
 function route() {
-  const h = location.hash.slice(1); current = ['board','search','new','reports','samples','settings'].includes(h) ? h : 'board';
+  const h = location.hash.slice(1); current = ['board','search','new','reports','samples','settings','users'].includes(h) ? h : 'board';
+  if (current === 'users' && !isAdmin()) current = 'board';
   render();
 }
 window.addEventListener('hashchange', route);
-function render() { if (!S.ready) { view.innerHTML = notReadyHTML(); navMark(); return; } ({ board: vBoard, search: vSearch, new: vNew, reports: vReports, samples: vSamples, settings: vSettings })[current](); navMark(); tick(); }
+function render() { if (!APP) return; if (!S.ready) { view.innerHTML = notReadyHTML(); navMark(); return; } ({ board: vBoard, search: vSearch, new: vNew, reports: vReports, samples: vSamples, settings: vSettings, users: vUsers })[current](); navMark(); tick(); }
 function navMark() { document.querySelectorAll('nav a').forEach(a => a.setAttribute('aria-current', a.dataset.v === current ? 'page' : 'false')); }
 function notReadyHTML() {
   const e = S.error;
   if (!e) return '<div class="empty">Loading tickets…</div>';
-  if (e.code === 'db_not_configured') return `<div class="notice"><span><b>The shared database is not connected yet.</b> The site is running, but it has no D1 database to store tickets in. Follow "Phase 1 setup" in the README (create the database, then add its binding to wrangler.jsonc). Nothing saved in your browsers has been touched.</span></div>`;
+  if (e.code === 'not_configured') return `<div class="notice"><span><b>The shared database is not connected yet.</b> The site is running but cannot reach the database. Tell the administrator.</span></div>`;
   return `<div class="notice"><span><b>Cannot load the tickets.</b> ${esc(e.message || 'No answer from the server.')} Trying again every few seconds.</span><button class="btn sm" onclick="refresh(true)">Try now</button></div>`;
 }
 
@@ -457,7 +579,7 @@ function vBoard() {
   if (!audio) h += `<div class="notice"><span>The alarm sound needs one tap to switch on in this browser.</span><button class="btn sm" onclick="enableAudio()">Enable alarm</button></div>`;
   else h += `<div class="notice ok"><span>Alarm sound is on.</span><button class="btn sm" onclick="showAlarm(null,'This is a test alarm.')">Test it</button></div>`;
   const lg = legacyTickets();
-  if (lg.length && !flag(DONEKEY) && !flag(SKIPKEY)) h += `<div class="notice"><span><b>${lg.length} ticket(s)</b> saved by the old version are still in this browser. Copy them into the shared database once, from one computer only.</span><button class="btn sm primary" onclick="importLegacy()">Import them</button><button class="btn sm" onclick="setFlag(SKIPKEY);vBoard()">Not now</button></div>`;
+  if (lg.length && isSup() && !flag(DONEKEY) && !flag(SKIPKEY)) h += `<div class="notice"><span><b>${lg.length} ticket(s)</b> saved by the old version are still in this browser. Copy them into the shared database once, from one computer only.</span><button class="btn sm primary" onclick="importLegacy()">Import them</button><button class="btn sm" onclick="setFlag(SKIPKEY);vBoard()">Not now</button></div>`;
   if (!open.length) h += `<div class="empty">No open tickets. <a href="#new">Add a ticket</a>, or load the six sheet rows on the <a href="#samples">Sample check</a> page.</div>`;
   else {
     h += `<div class="notice" style="border-left-color:var(--accent)"><span class="row"><b>Several tickets:</b>
@@ -482,16 +604,21 @@ function gridHTML() {
 }
 
 /* ===== Search tab: all tickets, open and closed ===== */
-let sq = '', sStatus = 'all';
+let sq = '', sStatus = 'all', sTimer = null, sSeq = 0, sCapped = false;
 function vSearch() {
   view.innerHTML = `<div class="bar"><h2>Search tickets</h2><button class="btn primary" onclick="location.hash='new'">New ticket</button></div>
   <div class="row" style="margin-bottom:12px">
     <input type="search" id="sq" placeholder="Ticket ID, area, customer ID, phone, impact, reason" aria-label="Search tickets" value="${esc(sq)}" style="flex:1 1 280px">
     <select id="sStatus" aria-label="Status" style="width:auto"><option value="all">All tickets</option><option value="open">Open</option><option value="on_hold">On hold</option><option value="restored">Closed</option></select>
-  </div><div id="res"></div>`;
+  </div><div id="res"><div class="empty">Searching…</div></div>`;
   const i = document.getElementById('sq'), st = document.getElementById('sStatus'); st.value = sStatus;
-  i.oninput = () => { sq = i.value; paintResults(); }; st.onchange = () => { sStatus = st.value; paintResults(); };
-  paintResults(); i.focus();
+  i.oninput = () => { sq = i.value; clearTimeout(sTimer); sTimer = setTimeout(runSearch, 300); }; st.onchange = () => { sStatus = st.value; runSearch(); };
+  runSearch(); i.focus();
+}
+async function runSearch() {
+  const seq = ++sSeq, r = await act(() => api('GET', `/search?q=${encodeURIComponent(sq)}&status=${sStatus}`));
+  if (!r || seq !== sSeq || current !== 'search') return;
+  S.found = r.tickets; sCapped = r.capped; paintResults();
 }
 function closedCard(t) {
   return `<article class="card hold" style="border-top-color:${t.breach ? 'var(--bad)' : 'var(--good)'}">
@@ -501,17 +628,16 @@ function closedCard(t) {
       <dt>MTTR</dt><dd>${durLong(Math.max(t.mttr, 0))}${t.held ? ` (held ${t.held} min)` : ''}</dd>
       <dt>Restored by</dt><dd>${esc(t.restReason || 'not recorded')}</dd>${t.reason ? `<dt>Breach reason</dt><dd>${esc(t.reason)}</dd>` : ''}
       ${t.contact ? `<dt>Contact</dt><dd>${esc(t.contact)}</dd>` : ''}${t.domain ? `<dt>Customer ID</dt><dd>${esc(t.domain)}</dd>` : ''}</dl>
-    <div class="sub">Closed and locked. Only a supervisor can correct it.</div>
-    <details><summary>History (${t.events.length})</summary><ul>${t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}</li>`).join('')}</ul></details></article>`;
+    <div class="sub">Closed and locked. Only a supervisor can correct it.</div>${isSup() ? `<div class="actions"><button class="btn sm" onclick="actCorrect(${t.id})">Correct this ticket</button></div>` : ''}
+    <details><summary>History (${t.events.length})</summary><ul>${t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}<span class="by"> · ${esc(e.by || '')}</span></li>`).join('')}</ul></details></article>`;
 }
 function paintResults() {
   const el = document.getElementById('res'); if (!el) return;
-  let list = S.tickets.filter(t => matches(t, sq));
-  if (sStatus === 'open') list = list.filter(t => t.status === 'open'); else if (sStatus !== 'all') list = list.filter(t => t.status === sStatus);
+  const list = S.found.map(t => (t.status !== 'restored' && S.tickets.find(x => x.id === t.id)) || t);
   const op = list.filter(t => t.status !== 'restored').sort((a, b) => slaLeftMin(a, nowS()) - slaLeftMin(b, nowS()));
   const cl = list.filter(t => t.status === 'restored').sort((a, b) => b.restored - a.restored);
   const all = op.concat(cl).slice(0, 60);
-  el.innerHTML = `<p class="sub" role="status">${list.length} ticket(s) found${list.length > 60 ? ', showing the first 60' : ''}${sq ? ` for "${esc(sq)}"` : ''}.</p>` +
+  el.innerHTML = `<p class="sub" role="status">${list.length}${sCapped ? '+' : ''} ticket(s) found${list.length > 60 ? ', showing the first 60' : ''}${sq ? ` for "${esc(sq)}"` : ''}.</p>` +
     (all.length ? `<div class="grid">${all.map(t => t.status === 'restored' ? closedCard(t) : card(t)).join('')}</div>` : `<div class="empty">No ticket found. Check the spelling, or <a href="#new">add it as a new ticket</a>.</div>`);
   tick();
 }
@@ -548,7 +674,7 @@ document.getElementById('editForm').addEventListener('submit', async e => {
   if (res) { applyTicket(res.ticket); editDlg.close(); render(); }
 });
 function card(t) {
-  const hist = t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}</li>`).join('');
+  const hist = t.events.slice().reverse().map(e => `<li>${fmtDT(e.t)} · ${esc(e.a)}${e.n ? ' · ' + esc(e.n) : ''}<span class="by"> · ${esc(e.by || '')}</span></li>`).join('');
   const etaBtn = !t.eta ? `<span class="row"><label style="flex-direction:row;align-items:center;gap:5px">min <input type="number" min="1" max="600" value="${S.settings.eta}" id="eta${t.id}" style="width:64px"></label>
       <button class="btn sm primary" onclick="actEta(${t.id})">Set ETA: team on the way</button></span>` : `<button class="btn sm" onclick="actEtaDlg(${t.id})">Edit ETA</button>`;
   const etrBtn = `<button class="btn sm primary" onclick="actEtr(${t.id})">${t.etr ? 'Update ETR' : 'Set ETR'}</button>`;
@@ -595,9 +721,17 @@ document.getElementById('etrForm').addEventListener('submit', async e => {
 });
 
 /* close dialog */
-const dlg = document.getElementById('closeDlg'); let closingId = null;
+const dlg = document.getElementById('closeDlg'); let closingId = null, correcting = false;
+function actCorrect(id) {
+  closingId = id; correcting = true; const t = byId(id), $ = x => document.getElementById(x);
+  $('closeTitle').textContent = `Correct closed ticket: ${t.no}`; $('cSave').textContent = 'Save correction'; $('cRestored').value = toInput(t.restored); $('cErr').textContent = '';
+  const fill = (sid, oid, val) => { const el = $(sid), has = !!val && [...el.options].some(o => o.value === val); el.value = has ? val : (val ? '__other' : ''); $(oid).value = has || !val ? '' : val; };
+  fill('cRest', 'cRestOther', t.restReason); fill('cReason', 'cOther', t.reason);
+  updClosePreview(); dlg.showModal();
+}
 function actClose(id) {
-  closingId = id; const t = byId(id);
+  closingId = id; correcting = false; const t = byId(id);
+  document.getElementById('cSave').textContent = 'Close ticket';
   document.getElementById('closeTitle').textContent = `Service restored: ${t.no}`;
   document.getElementById('cRestored').value = toInput(nowS());
   document.getElementById('cReason').value = ''; document.getElementById('cOther').value = ''; document.getElementById('cErr').textContent = '';
@@ -629,7 +763,7 @@ document.getElementById('closeForm').addEventListener('submit', async e => {
   }
   const rsel = document.getElementById('cRest').value, restReason = rsel === '__other' ? document.getElementById('cRestOther').value.trim() : rsel;
   if (!restReason) { err.textContent = 'Choose or type the reason for restoration.'; return; }
-  if (await post(`/tickets/${closingId}/close`, { restored: r, reason, restReason }, err)) { dlg.close(); render(); }
+  if (await post(`/tickets/${closingId}/${correcting ? 'correct' : 'close'}`, { restored: r, reason, restReason }, err)) { dlg.close(); if (current === 'search') runSearch(); render(); }
 });
 
 /* new ticket */
@@ -699,70 +833,109 @@ function vNew() {
   });
 }
 
-/* reports */
-function reportData(from, to) {
-  const rows = S.tickets.filter(t => t.status === 'restored' && t.reportDate >= from && t.reportDate <= to).sort((a, b) => a.restored - b.restored);
-  const cutoff = dayStart(to) + 86400e3;
-  const open = S.tickets.filter(t => t.received < cutoff && (t.status !== 'restored' || t.restored >= cutoff)).sort((a, b) => a.received - b.received);
-  const month = to.slice(0, 8) + '01', mtdRows = S.tickets.filter(t => t.status === 'restored' && t.reportDate >= month && t.reportDate <= to);
-  const avg = a => a.length ? a.reduce((s, t) => s + t.mttr, 0) / a.length : 0;
-  return { rows, open, cutoff, avg: avg(rows), mtd: avg(mtdRows), br: rows.filter(t => t.breach).length };
-}
+/* reports: the server works out the numbers; the page only draws them */
+let REP = null;
+const REPHEAD = ['Ticket no','Area','Time created by Veriboard','Time received','Wastage (min)','Time hold','Time resumed','Time held (min)','Time service restored','Reason for restoration','MTTR','Breach / non breach','Reason for breach'];
 function vReports() {
   const today = dayKey(nowS());
-  if (!P.range) P.range = { from: today, to: today };
-  const { from, to } = P.range, d = reportData(from, to), n = d.rows.length;
-  const head = ['Ticket no','Area','Time created by Veriboard','Time received','Wastage (min)','Time hold','Time resumed','Time held (min)','Time service restored','Reason for restoration','MTTR','Breach / non breach','Reason for breach'];
+  if (!P.range || !isSup()) P.range = { from: today, to: today };
+  if (REP && REP.from === P.range.from && REP.to === P.range.to) drawReport();
+  else view.innerHTML = '<div class="bar"><h2>End-of-day report</h2></div><div class="empty">Loading the report…</div>';
+  loadReport();
+}
+async function loadReport() {
+  const { from, to } = P.range, r = await act(() => api('GET', `/report?from=${from}&to=${to}`));
+  if (!r || current !== 'reports') return;
+  if (!isSup()) P.range = { from: r.from, to: r.to };
+  REP = r; drawReport();
+}
+function drawReport() {
+  const today = dayKey(nowS()), { from, to } = P.range, rows = REP.tickets, n = rows.length, head = REPHEAD, sup = isSup();
+  const br = rows.filter(t => t.breach).length, avg = n ? rows.reduce((a, t) => a + t.mttr, 0) / n : 0;
   const dt2 = ms => { if (ms == null) return ''; const x = fmtDT(ms).split(' '); return `<span class="dt"><span class="d">${x[0]}</span><span class="t">${x[1]}</span></span>`; };
-  const body = d.rows.map(t => {
+  const body = rows.map(t => {
     const hs = t.holds.slice().sort((a, b) => a.s - b.s);
     return `<tr><td>${esc(t.no)}</td><td>${esc(t.area)}</td><td>${dt2(t.start)}</td><td class="k">${dt2(t.received)}</td><td>${t.wastage}</td>
       <td>${hs.length ? dt2(hs[0].s) : ''}</td><td>${hs.length ? dt2(hs[hs.length-1].e) : ''}</td><td>${t.held || ''}</td><td class="k">${dt2(t.restored)}</td><td class="wrap">${esc(t.restReason)}</td>
       <td>${durHM(Math.max(t.mttr,0))}</td><td class="b ${t.breach ? 'br' : 'nb'}">${t.breach ? 'BREACH' : 'NON BREACH'}</td><td class="wrap">${esc(t.reason)}</td></tr>`;
   }).join('');
-  const openRows = d.open.map(t => {
-    const clock = nightRule(t.received), left = Math.floor((clock + S.settings.limit * MIN - d.cutoff) / MIN);
-    return `<tr><td>${esc(t.no)}</td><td>${esc(t.area)}</td><td>${fmtDT(t.received)}</td><td>${fmtDT(clock)}</td><td>${left > 0 ? durHM(left) : 'SLA passed'}</td></tr>`;
-  }).join('');
+  const openRows = REP.open.map(t => `<tr><td>${esc(t.no)}</td><td>${esc(t.area)}</td><td>${fmtDT(t.received)}</td><td>${fmtDT(t.clock)}</td><td>${t.leftMin > 0 ? durHM(t.leftMin) : 'SLA passed'}</td></tr>`).join('');
+  const dis = sup ? '' : 'disabled';
   view.innerHTML = `<div class="bar"><h2>End-of-day report</h2>
-    <label style="flex-direction:row;align-items:center;gap:6px" for="rf">From <input type="date" id="rf" value="${from}" style="width:auto"></label>
-    <label style="flex-direction:row;align-items:center;gap:6px" for="rt">To <input type="date" id="rt" value="${to}" style="width:auto"></label>
-    <button class="btn" id="rToday">Today</button><button class="btn primary" id="rCopy">Copy as CSV</button></div>
+    <label style="flex-direction:row;align-items:center;gap:6px" for="rf">From <input type="date" id="rf" value="${from}" style="width:auto" ${dis}></label>
+    <label style="flex-direction:row;align-items:center;gap:6px" for="rt">To <input type="date" id="rt" value="${to}" style="width:auto" ${dis}></label>
+    <button class="btn" id="rToday" ${dis}>Today</button><button class="btn primary" id="rCopy">Copy as CSV</button></div>
+  ${sup ? '' : '<p class="sub">Agents see today\'s report. Supervisors can open any day.</p>'}
   <div class="sum">
-    <div><small>Tickets closed</small><b>${n}</b></div><div><small>Breaches</small><b>${d.br}</b></div>
-    <div><small>Non breaches</small><b>${n - d.br}</b></div><div><small>Breach rate</small><b>${n ? Math.round(d.br / n * 100) : 0}%</b></div>
-    <div><small>Average MTTR (period)</small><b>${durHM(d.avg)}</b></div><div><small>Month-to-date average</small><b>${durHM(d.mtd)}</b></div>
+    <div><small>Tickets closed</small><b>${n}</b></div><div><small>Breaches</small><b>${br}</b></div>
+    <div><small>Non breaches</small><b>${n - br}</b></div><div><small>Breach rate</small><b>${n ? Math.round(br / n * 100) : 0}%</b></div>
+    <div><small>Average MTTR (period)</small><b>${durHM(avg)}</b></div>${sup ? `<div><small>Month-to-date average</small><b>${durHM(REP.mtdAvg || 0)}</b></div>` : ''}
   </div>
   ${n ? `<div class="tablewrap"><table class="rep"><thead><tr>${head.map(x => `<th>${x}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>` : `<div class="empty">No tickets were closed in this period.</div>`}
   <h3>Tickets still open at the end of the period (SLA time left, holds ignored)</h3>
-  ${d.open.length ? `<div class="tablewrap"><table><thead><tr><th>Ticket no</th><th>Area</th><th>Time received</th><th>SLA clock start</th><th>SLA time left</th></tr></thead><tbody>${openRows}</tbody></table></div>` : `<div class="empty">None.</div>`}
+  ${REP.open.length ? `<div class="tablewrap"><table><thead><tr><th>Ticket no</th><th>Area</th><th>Time received</th><th>SLA clock start</th><th>SLA time left</th></tr></thead><tbody>${openRows}</tbody></table></div>` : `<div class="empty">None.</div>`}
   <p class="sub" id="csvNote"></p>`;
   view.querySelectorAll('table.rep tbody tr').forEach(tr => tr.querySelectorAll('td').forEach((td, i) => td.setAttribute('data-label', head[i] || '')));
-  const set = () => { P.range = { from: document.getElementById('rf').value, to: document.getElementById('rt').value }; if (P.range.to < P.range.from) P.range.to = P.range.from; saveP(); render(); };
+  const set = () => { P.range = { from: document.getElementById('rf').value, to: document.getElementById('rt').value }; if (P.range.to < P.range.from) P.range.to = P.range.from; saveP(); vReports(); };
   document.getElementById('rf').onchange = set; document.getElementById('rt').onchange = set;
-  document.getElementById('rToday').onclick = () => { P.range = { from: today, to: today }; saveP(); render(); };
+  document.getElementById('rToday').onclick = () => { P.range = { from: today, to: today }; saveP(); vReports(); };
   document.getElementById('rCopy').onclick = () => {
     const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const csv = [head.map(q).join(',')].concat(d.rows.map(t => { const hs = t.holds.slice().sort((a, b) => a.s - b.s);
+    const csv = [head.map(q).join(',')].concat(rows.map(t => { const hs = t.holds.slice().sort((a, b) => a.s - b.s);
       return [t.no, t.area, fmtDT(t.start), fmtDT(t.received), t.wastage, hs.length ? fmtDT(hs[0].s) : '', hs.length ? fmtDT(hs[hs.length-1].e) : '', t.held || '', fmtDT(t.restored), t.restReason, durHM(Math.max(t.mttr,0)), t.breach ? 'BREACH' : 'NON BREACH', t.reason].map(q).join(','); })).join('\n');
     const note = document.getElementById('csvNote');
     (navigator.clipboard ? navigator.clipboard.writeText(csv) : Promise.reject()).then(() => note.textContent = 'CSV copied. Paste it into Excel.', () => { note.innerHTML = 'Copy blocked here. Select the text below:<br><textarea readonly style="margin-top:6px"></textarea>'; note.querySelector('textarea').value = csv; });
   };
 }
 
+/* users: the one admin approves, rejects, assigns roles, disables and removes */
+let USERS = null;
+async function vUsers() {
+  view.innerHTML = '<div class="bar"><h2>Users</h2></div><div class="empty">Loading…</div>';
+  const r = await act(() => api('GET', '/users')); if (!r || current !== 'users') return; USERS = r; drawUsers();
+}
+async function userAct(path, body, ask) { if (ask && !confirm(ask)) return; if (await act(() => api('POST', path, body))) { vUsers(); refresh(true); } }
+function drawUsers() {
+  const u = USERS.users, pend = u.filter(x => x.status === 'pending'), rest = u.filter(x => x.status !== 'pending');
+  const ago = ms => fmtDT(ms);
+  view.innerHTML = `<div class="bar"><h2>Users</h2><span class="sub">You are the only admin. Nobody sees any ticket until you approve them.</span></div>
+  <h3>Waiting for approval (${pend.length})</h3>
+  ${pend.length ? `<div class="tablewrap"><table><thead><tr><th>Email</th><th>Name</th><th>Decision</th></tr></thead><tbody>${pend.map(x => `<tr><td>${esc(x.email)}</td><td>${esc(x.name)}</td><td>
+    <button class="btn sm primary" data-u="${x.id}" data-b='{"status":"approved","role":"agent"}'>Approve as agent</button>
+    <button class="btn sm primary" data-u="${x.id}" data-b='{"status":"approved","role":"supervisor"}'>Approve as supervisor</button>
+    <button class="btn sm danger" data-u="${x.id}" data-b='{"status":"disabled"}'>Reject</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">No requests waiting.</div>'}
+  <h3>People</h3>
+  <div class="tablewrap"><table><thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${rest.map(x => `<tr><td>${esc(x.email)}</td><td>${esc(x.name)}</td>
+    <td>${x.role === 'admin' ? 'admin' : `<select data-role="${x.id}" aria-label="Role of ${esc(x.email)}"><option value="agent" ${x.role === 'agent' ? 'selected' : ''}>agent</option><option value="supervisor" ${x.role === 'supervisor' ? 'selected' : ''}>supervisor</option></select>`}</td>
+    <td>${esc(x.status)}</td><td>${x.role === 'admin' ? '' : `${x.status === 'approved' ? `<button class="btn sm" data-u="${x.id}" data-b='{"status":"disabled"}'>Disable</button>` : `<button class="btn sm" data-u="${x.id}" data-b='{"status":"approved"}'>Enable</button>`}
+      <button class="btn sm danger" data-rm="${x.id}" data-email="${esc(x.email)}">Remove</button>`}</td></tr>`).join('')}</tbody></table></div>
+  <h3>Add a person before they ask</h3>
+  <form class="f" id="addU"><label for="uEmail">Email<input id="uEmail" type="email" required></label><label for="uName">Name (optional)<input id="uName"></label>
+    <label for="uRole">Role<select id="uRole"><option value="agent">agent</option><option value="supervisor">supervisor</option></select></label>
+    <div class="err span" id="uErr" role="alert"></div><div class="span"><button class="btn primary" type="submit">Add and approve</button></div></form>
+  <h3>Audit log (logins, approvals, settings)</h3>
+  <div class="tablewrap"><table><thead><tr><th>When (Kigali)</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>${USERS.audit.map(a => `<tr><td>${ago(a.at)}</td><td>${esc(a.by)}</td><td>${esc(a.action)}</td><td class="wrap">${esc(a.detail)}</td></tr>`).join('') || '<tr><td colspan="4">Nothing yet.</td></tr>'}</tbody></table></div>
+  <p class="sub">Ticket actions (who created, held, closed or corrected a ticket) are in each ticket's history.</p>`;
+  view.querySelectorAll('[data-u]').forEach(b => b.onclick = () => userAct('/users/' + b.dataset.u, JSON.parse(b.dataset.b), JSON.parse(b.dataset.b).status === 'disabled' ? 'Disable this account? They are signed out within a minute.' : ''));
+  view.querySelectorAll('[data-role]').forEach(s => s.onchange = () => userAct('/users/' + s.dataset.role, { role: s.value }));
+  view.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => userAct(`/users/${b.dataset.rm}/remove`, {}, `Remove ${b.dataset.email} for good? If they have ticket history this is refused; disable them instead.`));
+  document.getElementById('addU').onsubmit = async e => { e.preventDefault(); const err = document.getElementById('uErr'); err.textContent = '';
+    if (await act(() => api('POST', '/users/add', { email: document.getElementById('uEmail').value, name: document.getElementById('uName').value, role: document.getElementById('uRole').value }), err)) vUsers(); };
+}
+
 /* sample check: the six rows from the tracker sheet */
 const SAMPLES = NOCSLA.SAMPLES, dmy = NOCSLA.dmy;
 function vSamples() {
-  view.innerHTML = `<div class="bar"><h2>Sample check</h2><button class="btn primary" id="load">Load the six rows into the board and report</button></div>
+  view.innerHTML = `<div class="bar"><h2>Sample check</h2>${isAdmin() ? '<button class="btn primary" id="load">Load the six rows into the board and report</button>' : '<span class="sub">Only the admin can load them into the database.</span>'}</div>
   <p class="sub" style="max-width:70ch">Rebuilds the six rows of the 31/07/2026 and 01/08/2026 tracker sheet and compares every MTTR and breach value with the sheet. Sample 05 uses 13:22 as the creation time, because the sheet's 21/07 is a typing error (a 6 minute wastage means 31/07 13:22). Sample 01 uses the sheet's 43 minutes held instead of end minus start.</p>
   <div class="tablewrap"><table><thead><tr><th>Row</th><th>Wastage (min)</th><th>Held (min)</th><th>MTTR here</th><th>MTTR in sheet</th><th>Result here</th><th>Result in sheet</th><th>Match</th></tr></thead><tbody>
   ${SAMPLES.map(s => { const r = NOCSLA.closeCalc(NOCSLA.sampleTicket(s), dmy(s[4]), S.settings), held = r.held, ok = r.mttr === s[6] && r.breach === s[7];
     return `<tr><td>${s[0]}</td><td>${r.wastage}</td><td>${held}</td><td>${durHM(r.mttr)} (${r.mttr})</td><td>${durHM(s[6])} (${s[6]})</td><td>${r.breach ? 'BREACH' : 'NON BREACH'}</td><td>${s[7] ? 'BREACH' : 'NON BREACH'}</td><td class="${ok ? 'ok' : 'mis'}"><b>${ok ? 'OK' : 'MISMATCH'}</b></td></tr>`; }).join('')}
   </tbody></table></div>
   <p class="sub">The check uses your current settings (limit ${durLong(S.settings.limit)}, working hours ${S.settings.ws} to ${S.settings.we}). Change them and watch which rows break.</p>`;
-  document.getElementById('load').onclick = async () => {
+  const lb = document.getElementById('load'); if (lb) lb.onclick = async () => {
     if (!(await post('/samples/load', {}))) return;
-    P.range = { from: '2026-07-31', to: '2026-08-01' }; saveP(); await refresh(true); location.hash = 'reports';
+    P.range = { from: '2026-07-31', to: '2026-08-01' }; saveP(); REP = null; await refresh(true); location.hash = 'reports';
   };
 }
 
@@ -775,7 +948,8 @@ function vSettings() {
     <label for="s_eta">Team on the way countdown (minutes)<input type="number" id="s_eta" min="1" value="${s.eta}"></label>
     <label for="s_ws">Working hours start<input type="time" id="s_ws" value="${s.ws}"></label>
     <label for="s_we">Working hours end (assumed 18:00, to confirm)<input type="time" id="s_we" value="${s.we}"></label>
-    <div class="span row"><button class="btn primary" type="submit">Save settings</button><span id="sOk" class="sub" role="status"></span></div>
+    <label for="s_idle">Sign out after this many minutes without activity<input type="number" id="s_idle" min="5" max="720" value="${s.idle}"></label>
+    <div class="span row">${isAdmin() ? '<button class="btn primary" type="submit">Save settings</button>' : '<span class="sub">Only the admin can change these settings.</span>'}<span id="sOk" class="sub" role="status"></span></div>
   </form>
   <h3>Alarm sound</h3>
   <div class="f" id="sound">
@@ -793,11 +967,12 @@ function vSettings() {
     <div class="sub span" id="vMsg" role="status">${voiceData ? 'A voice message is saved in this browser.' : 'Say something like: "Ticket alarm. Call the field team now." Up to 15 seconds.'} Loudness above ×1 boosts the sound; keep the phone or computer volume up too.</div>
   </div>
   <h3>Data</h3>
-  <p class="sub" style="max-width:70ch">Tickets, history and the four settings above are stored in the shared database, so every screen and every person sees the same data. Your alarm sound, voice message and loudness stay in this browser only.</p>
-  ${(() => { const lg = legacyTickets(); return lg.length ? `<p class="sub" style="max-width:70ch">This browser still holds <b>${lg.length}</b> ticket(s) saved by the old version${flag(DONEKEY) ? ' (already imported once; importing again skips tickets that exist)' : ''}. Import copies them into the shared database; it does not delete them from this browser.</p><button class="btn primary" id="impBtn">Import ${lg.length} ticket(s) into the shared database</button> <span id="impNote" class="sub" role="status"></span>` : '<p class="sub">No tickets from the old version are saved in this browser.</p>'; })()}`;
+  <p class="sub" style="max-width:70ch">Tickets, history and the settings above are stored in the shared database (Supabase), so every screen and every person sees the same data. Your alarm sound, voice message and loudness stay in this browser only.</p>
+  ${(() => { const lg = legacyTickets(); return lg.length && isSup() ? `<p class="sub" style="max-width:70ch">This browser still holds <b>${lg.length}</b> ticket(s) saved by the old version${flag(DONEKEY) ? ' (already imported once; importing again skips tickets that exist)' : ''}. Import copies them into the shared database; it does not delete them from this browser.</p><button class="btn primary" id="impBtn">Import ${lg.length} ticket(s) into the shared database</button> <span id="impNote" class="sub" role="status"></span>` : '<p class="sub">No tickets from the old version are saved in this browser.</p>'; })()}`;
+  if (!isAdmin()) document.querySelectorAll('#sf input').forEach(i => { i.disabled = true; });
   document.getElementById('sf').addEventListener('submit', async e => {
     e.preventDefault(); const ok = document.getElementById('sOk');
-    const r = await act(() => api('PUT', '/settings', { limit: +document.getElementById('s_limit').value || 120, eta: +document.getElementById('s_eta').value || 50, ws: document.getElementById('s_ws').value || '07:00', we: document.getElementById('s_we').value || '18:00' }), ok);
+    const r = await act(() => api('PUT', '/settings', { limit: +document.getElementById('s_limit').value || 120, eta: +document.getElementById('s_eta').value || 50, ws: document.getElementById('s_ws').value || '07:00', we: document.getElementById('s_we').value || '18:00', idle: +document.getElementById('s_idle').value || 60 }), ok);
     if (r) { S.settings = r.settings; ok.textContent = 'Saved for everyone. Closed tickets keep the values they were closed with.'; }
   });
   const $ = id => document.getElementById(id), msg = m => { $('vMsg').textContent = m; };
@@ -862,8 +1037,7 @@ function tick() {
 setInterval(tick, 1000);
 setInterval(() => refresh(), 5000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-route();
-refresh();
+boot();
 </script>
 </body>
 </html>
